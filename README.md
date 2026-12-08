@@ -40,7 +40,8 @@ is routed through Notion's MCP tools behind an explicit lock.
 
 ### Download
 
-Download the latest `Notionalia.app` from [Releases](../../releases) and move it to **Applications**.
+Download the latest `Notionalia-*.zip` from [Releases](../../releases), unzip it
+and move `Notionalia.app` to **Applications**.
 
 Release builds are not notarized yet. If macOS blocks the first launch, open
 **System Settings → Privacy & Security**, choose **Open Anyway**, or run
