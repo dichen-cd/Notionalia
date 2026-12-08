@@ -1,0 +1,59 @@
+import AppKit
+import SidecarCore
+
+MainActor.assumeIsolated {
+    if CommandLine.arguments.contains("--self-check") {
+        // Headless: construct the panel with a throwaway config directory and
+        // validate Auto Layout without showing a window or touching TCC.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sidecar-self-check-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let store = ConfigStore(baseDirectory: temporary)
+        let controller = PanelController(store: store)
+        controller.selfCheck()
+
+        let assets = TranscriptWebView.assetReport()
+        print("web self-check: \(assets.files) required assets present")
+        if !assets.missing.isEmpty {
+            for path in assets.missing { print("  missing: \(path)") }
+            exit(5)
+        }
+
+        let statusIcon = StatusIcon.image()
+        print("menu bar self-check: \(statusIcon == nil ? "missing menubar.svg" : "template icon 18x18")")
+        if statusIcon == nil { exit(6) }
+
+        let configText = (try? String(contentsOf: store.configURL, encoding: .utf8)) ?? ""
+        let hasNulls = configText.contains("\"id\" : null") && configText.contains("\"providerID\" : null")
+        print("config self-check: \(hasNulls ? "model id/providerID nulls present" : "missing nulls")")
+        print("l10n self-check: \(L10n.t("app.name"))")
+        if L10n.t("app.name") == "app.name" {
+            print("l10n self-check: en.json missing from bundle")
+            exit(3)
+        }
+        if !hasNulls {
+            print("config self-check: expected explicit nulls in config.json")
+            exit(4)
+        }
+
+        // Saving without changing anything must report success; a nil result
+        // from onSave is the success path, not an error.
+        let settings = SettingsWindowController(store: store)
+        settings.onSave = { _, _, _, _, _ in nil }
+        settings.saveForSelfCheck(hotkey: "alt+space", agent: "build", scope: "page",
+                           readOnly: true, login: false)
+        let savedText = L10n.t("settings.saved")
+        print("settings self-check: \(settings.statusText == savedText ? "save ok" : "unexpected: \(settings.statusText)")")
+        if settings.statusText != savedText { exit(7) }
+        try? FileManager.default.removeItem(at: temporary)
+        exit(0)
+    }
+
+    let application = NSApplication.shared
+    let delegate = AppDelegate()
+    application.delegate = delegate
+    application.setActivationPolicy(.accessory)
+    application.run()
+}

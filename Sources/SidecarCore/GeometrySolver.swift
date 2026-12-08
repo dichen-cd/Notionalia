@@ -1,0 +1,128 @@
+import Foundation
+import CoreGraphics
+
+/// Panel placement rules, kept pure so they can be tested without AppKit.
+///
+/// All rectangles use AppKit screen coordinates (origin bottom-left, y up).
+public struct PanelGeometry: Equatable {
+    public var width: CGFloat
+    public var minWidth: CGFloat
+    public var maxWidth: CGFloat
+    public var heightRatio: CGFloat
+    public var gap: CGFloat
+    public var minHeight: CGFloat
+
+    public init(width: CGFloat = 440,
+                minWidth: CGFloat = 360,
+                maxWidth: CGFloat = 720,
+                heightRatio: CGFloat = 0.75,
+                gap: CGFloat = 12,
+                minHeight: CGFloat = 400) {
+        self.width = width
+        self.minWidth = minWidth
+        self.maxWidth = maxWidth
+        self.heightRatio = heightRatio
+        self.gap = gap
+        self.minHeight = minHeight
+    }
+}
+
+/// Where the panel goes and how it got there.
+public struct PanelPlacementResult: Equatable {
+    public let frame: CGRect
+    /// True when the screen had no room beside the window, so the panel
+    /// overlaps the window's right edge instead.
+    public let overlays: Bool
+    public let collapsed: Bool
+}
+
+public enum PanelPlacement {
+    public static let collapsedSize = CGSize(width: 260, height: 36)
+
+    /// Frame for the panel next to `notion` inside `screen` (usually the
+    /// screen's `visibleFrame`). `offset` is the user's remembered drag offset.
+    public static func placement(notion: CGRect,
+                                 screen: CGRect,
+                                 geometry: PanelGeometry,
+                                 offset: CGSize = .zero,
+                                 collapsed: Bool = false) -> PanelPlacementResult {
+        guard notion.width > 0, notion.height > 0, screen.width > 0, screen.height > 0 else {
+            return PanelPlacementResult(frame: .zero, overlays: false, collapsed: collapsed)
+        }
+
+        if collapsed {
+            return collapsedPlacement(notion: notion, screen: screen,
+                                      geometry: geometry, offset: offset)
+        }
+
+        let width = min(max(geometry.width, geometry.minWidth), geometry.maxWidth)
+        let maxHeight = max(geometry.minHeight, screen.height - 24)
+        let height = min(max(notion.height * geometry.heightRatio, geometry.minHeight), maxHeight)
+
+        // Flush to the right edge, outside the window when the screen allows it.
+        let outsideX = notion.maxX + geometry.gap
+        let overlays = outsideX + width > screen.maxX
+
+        var panelWidth = width
+        var x: CGFloat
+        if overlays {
+            // The plan asks for the panel to sit just inside the right edge.
+            panelWidth = min(width, max(geometry.minWidth, notion.width - 16))
+            x = notion.maxX - panelWidth - 8
+        } else {
+            x = outsideX
+        }
+        x += offset.width
+
+        var y = notion.midY - height / 2 + offset.height
+
+        x = min(max(x, screen.minX), max(screen.minX, screen.maxX - panelWidth))
+        y = min(max(y, screen.minY), max(screen.minY, screen.maxY - height))
+
+        let frame = CGRect(x: x, y: y, width: panelWidth, height: height)
+        return PanelPlacementResult(frame: frame, overlays: overlays, collapsed: false)
+    }
+
+    public static func frame(notion: CGRect,
+                             screen: CGRect,
+                             geometry: PanelGeometry,
+                             offset: CGSize = .zero,
+                             collapsed: Bool = false) -> CGRect {
+        placement(notion: notion, screen: screen, geometry: geometry,
+                  offset: offset, collapsed: collapsed).frame
+    }
+
+    /// Converts an Accessibility (top-left origin, y down) rectangle into
+    /// AppKit screen coordinates. The primary display defines the origin.
+    public static func appKitFrame(fromAX rect: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: rect.minX,
+               y: primaryHeight - rect.maxY,
+               width: rect.width,
+               height: rect.height)
+    }
+
+    private static func collapsedPlacement(notion: CGRect,
+                                           screen: CGRect,
+                                           geometry: PanelGeometry,
+                                           offset: CGSize) -> PanelPlacementResult {
+        let size = collapsedSize
+        let outsideX = notion.maxX + geometry.gap
+        let overlays = outsideX + size.width > screen.maxX
+        let x = overlays ? notion.maxX - size.width - 8 : outsideX
+        let y = notion.maxY - size.height - 8
+        let rect = CGRect(x: x + offset.width,
+                          y: y + offset.height,
+                          width: size.width,
+                          height: size.height)
+        return PanelPlacementResult(frame: clamped(rect, to: screen),
+                                    overlays: overlays,
+                                    collapsed: true)
+    }
+
+    private static func clamped(_ rect: CGRect, to screen: CGRect) -> CGRect {
+        var r = rect
+        r.origin.x = min(max(r.minX, screen.minX), max(screen.minX, screen.maxX - r.width))
+        r.origin.y = min(max(r.minY, screen.minY), max(screen.minY, screen.maxY - r.height))
+        return r
+    }
+}

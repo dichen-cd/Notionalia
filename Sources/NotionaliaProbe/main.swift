@@ -1,0 +1,260 @@
+import Foundation
+import AppKit
+import SidecarCore
+
+// MARK: - Options
+
+struct Options {
+    var pid: pid_t?
+    var title: String?
+    var pageID: String?
+    var selectionText: String?
+    var captureSelection = true
+    var captureViewport = true
+    var renderDocument = true
+    var restoreClipboard = true
+    var pretty = true
+    var dumpAX = false
+    var trustPrompt = false
+    var activate = false
+    var dictionary = false
+}
+
+func parseOptions() -> Options {
+    var o = Options()
+    let args = Array(CommandLine.arguments.dropFirst())
+    var i = 0
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--pid":
+            i += 1; if i < args.count { o.pid = pid_t(args[i]) }
+        case "--title":
+            i += 1; if i < args.count { o.title = args[i] }
+        case "--page-id":
+            i += 1; if i < args.count { o.pageID = args[i] }
+        case "--selection-text":
+            i += 1; if i < args.count { o.selectionText = args[i] }
+        case "--no-selection": o.captureSelection = false
+        case "--no-viewport": o.captureViewport = false
+        case "--no-document": o.renderDocument = false
+        case "--no-restore": o.restoreClipboard = false
+        case "--compact": o.pretty = false
+        case "--dump-ax": o.dumpAX = true
+        case "--trust": o.trustPrompt = true
+        case "--activate": o.activate = true
+        case "--dictionary":
+            o.dictionary = true
+            o.renderDocument = false
+            o.captureViewport = false
+            o.captureSelection = false
+        case "--help", "-h":
+            print("""
+            notionalia-probe — perception-layer probe
+
+              --pid <n>          target process (default: Notion)
+              --title <s>        override the AX window title
+              --page-id <id>     override page identity
+              --selection-text   resolve this text as if it were selected (offline test)
+              --no-selection     skip clipboard capture
+              --no-viewport      skip AX viewport extraction
+              --no-document      skip document render
+              --no-restore       leave the copied text on the clipboard
+              --compact          single-line JSON
+              --dump-ax          print the accessibility tree and exit
+              --trust            prompt for Accessibility permission
+              --activate         activate Notion before capture (test only)
+              --dictionary       dump page titles from the cache and exit
+            """)
+            exit(0)
+        default:
+            FileHandle.standardError.write(Data("unknown argument: \(a)\n".utf8))
+            exit(2)
+        }
+        i += 1
+    }
+    return o
+}
+
+// MARK: - Helpers
+
+func findNotionApp(pid: pid_t?) -> NSRunningApplication? {
+    let apps = NSWorkspace.shared.runningApplications
+    if let pid {
+        return apps.first { $0.processIdentifier == pid }
+    }
+    return apps.first { $0.bundleIdentifier == "notion.id" }
+}
+
+func jsonString<T: Encodable>(_ value: T, pretty: Bool) -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                                     : [.withoutEscapingSlashes]
+    guard let data = try? encoder.encode(value) else { return "{}" }
+    return String(data: data, encoding: .utf8) ?? "{}"
+}
+
+// MARK: - Main
+
+let opts = parseOptions()
+
+if opts.trustPrompt {
+    _ = AX.requestTrust()
+}
+
+guard let app = findNotionApp(pid: opts.pid) else {
+    FileHandle.standardError.write(Data("Notion is not running\n".utf8))
+    exit(1)
+}
+
+let pid = app.processIdentifier
+var errors: [String] = []
+
+if AX.isTrusted {
+    AX.enableAccessibility(pid: pid)
+}
+
+if opts.activate {
+    app.activate()
+    usleep(900_000)
+}
+
+if opts.dumpAX {
+    for line in AX.dumpTree(pid: pid) { print(line) }
+    exit(0)
+}
+
+if opts.dictionary {
+    do {
+        let virtual = VirtualState.load()
+        let store = try BlockStore(userID: virtual?.userID)
+        let pages = store.blocks.values.filter { $0.type == "page" }
+            .map { ["id": $0.id, "title": store.titleText(of: $0)] }
+            .sorted { ($0["title"] ?? "") < ($1["title"] ?? "") }
+        print(jsonString(pages, pretty: true))
+    } catch {
+        FileHandle.standardError.write(Data("dictionary failed: \(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+
+var timings: [String: Double] = [:]
+
+let frontmost = NSWorkspace.shared.frontmostApplication
+let isFrontmost = frontmost?.processIdentifier == pid
+let screenLocked = ScreenState.isLocked
+let target = TargetInfo(bundleID: app.bundleIdentifier,
+                        name: app.localizedName,
+                        pid: pid,
+                        frontmost: isFrontmost,
+                        screenLocked: screenLocked)
+
+if screenLocked {
+    errors.append("screen is locked; AX panels are not rendered and the AX tree is degenerate")
+} else if !isFrontmost {
+    errors.append("Notion is not frontmost; selection capture skipped")
+}
+
+let axTrusted = AX.isTrusted
+if !axTrusted {
+    errors.append("Accessibility permission not granted; AX title/viewport/selection unavailable")
+}
+
+// Window title (AX is the only real-time source).
+var windowTitle: String? = opts.title
+if windowTitle == nil, axTrusted {
+    let t0 = Date()
+    windowTitle = AX.windowTitle(pid: pid)
+    timings["axTitle"] = Date().timeIntervalSince(t0) * 1000
+}
+if windowTitle == nil, opts.title == nil {
+    errors.append("AX window title unavailable")
+}
+
+// Virtual state (user / space / URL cross-check).
+let tVirtual = Date()
+let virtual = VirtualState.load()
+timings["virtualState"] = Date().timeIntervalSince(tVirtual) * 1000
+
+// Block store.
+let tStore = Date()
+var store: BlockStore?
+do {
+    store = try BlockStore(userID: virtual?.userID)
+    if let store { timings["blockStore"] = store.loadMS }
+} catch {
+    errors.append("block store failed: \(error)")
+}
+let storeLoadMS = Date().timeIntervalSince(tStore) * 1000
+if store == nil { timings["blockStore"] = storeLoadMS }
+
+let identity = store.map {
+    IdentityResolver.resolve(windowTitle: windowTitle, virtual: virtual,
+                             store: $0, overridePageID: opts.pageID)
+}
+if let identity {
+    errors.append(contentsOf: identity.warnings)
+}
+
+// Document.
+var document: DocumentSnapshot?
+if opts.renderDocument, let identity, let pageID = identity.pageID, let store {
+    let t0 = Date()
+    let renderer = MarkdownRenderer(store: store)
+    let rendered = renderer.render(pageID: pageID)
+    timings["document"] = Date().timeIntervalSince(t0) * 1000
+    document = DocumentSnapshot(markdown: rendered.markdown, chars: rendered.chars,
+                                blockCount: rendered.blockCount, truncated: rendered.truncated,
+                                ms: timings["document"] ?? 0)
+}
+
+// Viewport.
+var viewport: ViewportSnapshot?
+if opts.captureViewport, axTrusted, !screenLocked {
+    let t0 = Date()
+    let result = AX.viewportText(pid: pid)
+    let ms = Date().timeIntervalSince(t0) * 1000
+    timings["viewport"] = ms
+    viewport = ViewportSnapshot(text: result.text, source: result.source,
+                                nodeCount: result.nodeCount, ms: ms)
+}
+
+// Selection. Must happen before any panel takes focus; the CLI has none.
+var selection: SelectionSnapshot?
+if let forced = opts.selectionText {
+    selection = SelectionSnapshot(text: forced, kind: .selection, source: "argument", ms: 0)
+} else if opts.captureSelection {
+    if !axTrusted {
+        selection = SelectionSnapshot(text: nil, kind: .none, source: "no-ax-permission", ms: 0)
+    } else if screenLocked {
+        selection = SelectionSnapshot(text: nil, kind: .none, source: "screen-locked", ms: 0)
+    } else if !isFrontmost {
+        selection = SelectionSnapshot(text: nil, kind: .none, source: "not-frontmost", ms: 0)
+    } else {
+        let result = SelectionCapture.capture(pid: pid, restore: opts.restoreClipboard)
+        timings["selection"] = result.ms
+        selection = SelectionSnapshot(text: result.text,
+                                      kind: result.text == nil ? .none : .selection,
+                                      source: "clipboard", ms: result.ms)
+    }
+}
+
+// Block resolution.
+var block: BlockMatch?
+if let text = selection?.text, let store {
+    let t0 = Date()
+    let resolved = BlockResolver.resolve(selection: text, store: store)
+    timings["blockResolver"] = Date().timeIntervalSince(t0) * 1000
+    block = BlockMatch(blockID: resolved.blockID, confidence: resolved.confidence,
+                       matchedBy: resolved.matchedBy, candidates: resolved.candidates)
+    selection?.kind = resolved.kind
+}
+
+let report = ProbeReport(ok: errors.isEmpty || identity?.pageID != nil,
+                         generatedAt: ISO8601DateFormatter().string(from: Date()),
+                         target: target, identity: identity, document: document,
+                         viewport: viewport, selection: selection, block: block,
+                         errors: errors, timings: timings)
+
+print(jsonString(report, pretty: opts.pretty))

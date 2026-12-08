@@ -1,0 +1,1372 @@
+import AppKit
+import SidecarCore
+
+/// Owns the panel: placement, following, visibility and the read-only switch.
+@MainActor
+final class PanelController: NSObject, NSWindowDelegate {
+    private let store: ConfigStore
+    private let tracker = NotionTracker()
+    private let memory: PanelMemoryStore
+    private let window: PanelWindow
+    private let root: PanelRootView
+
+    private var observer: AXWindowObserver?
+    private var followTimer: Timer?
+    private var localMonitor: Any?
+
+    private var lastNotionRect: CGRect = .zero
+    private var currentScreen: CGRect = .zero
+    private var screenVisibleFrame: CGRect = .zero
+    private var isProgrammaticFrame = false
+    private var lastRepositionTime: TimeInterval = 0
+    private var lastTitleTime: TimeInterval = 0
+
+    private var collapsed = false
+    private var pinned: Bool
+    private var readOnly = true
+    private var userHidden = false
+    /// Set when the user switches away while typing in the input. The panel
+    /// stays for that switch, and the exception ends when Notion returns.
+    private var focusException = false
+    private var overlay = false
+
+    private var memoryKey: String?
+    private var entry: PanelMemoryEntry
+
+    private let chat = ChatSession()
+    private let registry: SessionRegistry
+    private let notion = NotionContext()
+    private var pendingSelection: String?
+    /// pageID → page `lastEdited` at the moment the document was injected.
+    private var injectedPages: [String: Double] = [:]
+    private var compactedPages = Set<String>()
+    /// Pages the user explicitly excluded from automatic injection.
+    private var suppressedPages = Set<String>()
+    /// One-shot switch for the very next message (the chip toggle).
+    private var injectionOptOut = false
+    private var turnCount = 0
+    private var injectionRecords: [String: InjectionRecord] = [:]
+
+    struct InjectionRecord {
+        var chars: Int
+        var turn: Int
+        var at: Date
+        var lastEdited: Double?
+    }
+    private var lastPageTitle: String?
+    private var lastPageID: String?
+    private var warnedTitles = Set<String>()
+    private var lastUserText: String?
+    private var schemaWarned = false
+
+    private struct AttachmentItem {
+        let id: String
+        let title: String
+        let markdown: String
+        let truncated: Bool
+        var chars: Int { markdown.count }
+    }
+    private var attachments: [AttachmentItem] = []
+    private var identityCache: [String: NotionContext.IdentitySummary] = [:]
+    private var identityTask: Task<Void, Never>?
+    private var lastMCPCheck = Date.distantPast
+    private var mcpWarningShown = false
+    private var modelsLoaded = false
+    private var modelOverride: ModelRef?
+    private var resolvedModel: ModelRef?
+    private var activePageID: String?
+    private var pageSessionIDs: [String: String] = [:]
+    private var pageSwitchTask: Task<Void, Never>?
+    private let trace = ProcessInfo.processInfo.environment["NOTIONALIA_TRACE"] == "1"
+
+    init(store: ConfigStore) {
+        self.store = store
+        let registry = SessionRegistry(directory: store.directory)
+        self.registry = registry
+        for record in registry.sorted {
+            if let page = record.pageID, pageSessionIDs[page] == nil {
+                pageSessionIDs[page] = record.id
+            }
+        }
+        memory = PanelMemoryStore(directory: store.directory)
+        pinned = store.config.panel.pinned
+        readOnly = store.config.write.defaultMode != "write"
+        entry = PanelMemoryEntry(width: store.config.panel.width)
+
+        let initial = NSRect(x: 0, y: 0, width: store.config.panel.width, height: 600)
+        window = PanelWindow(contentRect: initial)
+        root = PanelRootView(config: store.config)
+        super.init()
+
+        window.contentView = root
+        window.delegate = self
+        root.setResizeLimits(minWidth: store.config.panel.minWidth,
+                             maxWidth: store.config.panel.maxWidth)
+        root.setReadOnly(readOnly)
+        root.setPinned(pinned)
+        wireCallbacks()
+        wireChat()
+        chat.isReadOnly = readOnly
+        notion.warmUp()
+        loadModelsIfNeeded()
+        cleanupSessions()
+        installKeyMonitor()
+    }
+
+    deinit {
+        observer?.stop()
+        followTimer?.invalidate()
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+    }
+
+    // MARK: - Wiring
+
+    private func wireCallbacks() {
+        root.onToggleLock = { [weak self] in
+            guard let self else { return }
+            readOnly.toggle()
+            chat.setReadOnly(readOnly)
+            if readOnly { chat.rejectPendingPermission() }
+            root.setReadOnly(readOnly)
+            Log.write("panel: mode = \(readOnly ? "read-only" : "write")")
+        }
+        root.onTogglePin = { [weak self] in self?.togglePin() }
+        root.onNewChat = { [weak self] in
+            self?.startNewChat()
+        }
+        root.onCollapse = { [weak self] in self?.collapse() }
+        root.onClose = { [weak self] in self?.hide(userInitiated: true) }
+        root.onExpand = { [weak self] in self?.expand() }
+        root.onHistory = { [weak self] in
+            guard let self else { return }
+            let records = self.registry.sorted
+            Log.write("history: \(records.count) record(s), active page \(self.activePageID ?? "nil")")
+            self.root.showHistory(records, currentID: self.chat.sessionID)
+        }
+        root.onHistoryPick = { [weak self] id in
+            self?.openHistory(id)
+        }
+        root.onHistoryRemove = { [weak self] id in
+            guard let self else { return }
+            self.registry.remove(id: id)
+            if self.chat.sessionID == id {
+                // The session itself stays on the server; just stop pointing at it.
+                self.chat.reset()
+                self.activePageID = nil
+                self.root.clearTranscript()
+                self.root.setContextState(self.lastPageTitle == nil ? .notInContext : .willInject)
+            }
+            self.pageSessionIDs = self.pageSessionIDs.filter { $0.value != id }
+            Log.write("history: removed \(id) from the panel list")
+        }
+        root.onClearSelection = { [weak self] in
+            self?.pendingSelection = nil
+            self?.root.setSelection(nil)
+        }
+        root.onOpenAccessibility = { PanelController.openAccessibilitySettings() }
+        root.onSend = { [weak self] text in
+            self?.send(text)
+        }
+        root.onStop = { [weak self] in
+            self?.chat.stop()
+        }
+        root.onPermissionReply = { [weak self] decision in
+            self?.chat.respondPermission(decision)
+        }
+        root.onRetry = { [weak self] in
+            self?.retryLast()
+        }
+        root.onMention = { [weak self] in
+            self?.showPagePicker()
+        }
+        root.onAttachmentRemove = { [weak self] id in
+            self?.removeAttachment(id)
+        }
+        root.onContextClick = { [weak self] in
+            self?.handleContextClick()
+        }
+        root.onStartNewSession = { [weak self] in
+            self?.startNewSessionFromPopover()
+        }
+        root.onModelChange = { [weak self] model in
+            self?.modelOverride = model
+            Log.write("model: selected \(model?.display ?? "default")")
+        }
+        root.onReinject = { [weak self] in
+            guard let self else { return }
+            if let pageID = self.lastPageID {
+                self.injectedPages.removeValue(forKey: pageID)
+                self.compactedPages.remove(pageID)
+                self.suppressedPages.remove(pageID)
+                self.injectionRecords.removeValue(forKey: pageID)
+            }
+            self.injectionOptOut = false
+            self.root.setContextState(.willInject)
+            self.root.appendAssistantNotice(L10n.t("context.will_reinject"))
+            Log.write("context: manual re-inject armed for \(self.lastPageID ?? "nil")")
+        }
+        root.onResize = { [weak self] width in
+            guard let self else { return }
+            entry.width = width
+            if let key = memoryKey { memory.save(entry, for: key) }
+        }
+    }
+
+    /// One path for the New button and Cmd+N: stop the server
+    /// turn first, then reset the session and every piece of context state.
+    private func startNewChat() {
+        if chat.streaming { chat.stop() }
+        attachments.removeAll()
+        root.clearAttachments()
+        lastUserText = nil
+        if let active = activePageID { pageSessionIDs[active] = nil }
+        activePageID = nil
+        mcpWarningShown = false
+        lastMCPCheck = .distantPast
+        pageSwitchTask?.cancel()
+        chat.reset()
+        injectedPages.removeAll()
+        compactedPages.removeAll()
+        suppressedPages.removeAll()
+        injectionRecords.removeAll()
+        injectionOptOut = false
+        turnCount = 0
+        warnedTitles.removeAll()
+        pendingSelection = nil
+        root.closeContextPopover()
+        root.clearTranscript()
+        root.setSelection(nil)
+        root.setFooter(pageID: lastPageID, blockID: nil)
+        root.setContextState(lastPageTitle == nil ? .notInContext : .willInject)
+        Log.write("panel: new chat")
+    }
+
+    private func installKeyMonitor() {
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, window.isKeyWindow else { return event }
+            if event.keyCode == 53, !collapsed {
+                if root.hasMarkedText {
+                    // Let the input method cancel its candidate window first.
+                    return event
+                }
+                collapse()
+                return nil
+            }
+            if event.modifierFlags.contains(.command), event.keyCode == 45 {
+                startNewChat()
+                root.focusInput()
+                return nil
+            }
+            return event
+        }
+    }
+
+    // MARK: - Visibility
+
+    func show(focusInput: Bool) {
+        loadModelsIfNeeded()
+        guard tracker.isRunning else {
+            root.appendNotice("notice.no_notion")
+            showDetached(focusInput: focusInput)
+            Log.write("panel: Notion not running; showing detached panel")
+            return
+        }
+        userHidden = false
+        focusException = false
+        attachObserver()
+        applyPlacement(force: true)
+        window.alphaValue = overlay ? 0.97 : 1
+        window.orderFrontRegardless()
+        if focusInput {
+            window.makeKey()
+            root.focusInput()
+            Log.write("panel: focus requested key=\(window.isKeyWindow) appActive=\(NSApp.isActive) responder=\(String(describing: window.firstResponder.map { type(of: $0) }))")
+        }
+        startFollowTimer()
+        updateTrustBanner()
+        Log.write("panel: shown (focus=\(focusInput))")
+    }
+
+    /// Shows at the right edge of the main screen when Notion is not running,
+    /// so the "Notion is not running" notice is actually visible.
+    private func showDetached(focusInput: Bool) {
+        stopFollowTimer()
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let width = store.config.panel.width
+            let height = min(600, screen.visibleFrame.height - 40)
+            let frame = NSRect(x: screen.visibleFrame.maxX - width - 12,
+                               y: screen.visibleFrame.midY - height / 2,
+                               width: width,
+                               height: height)
+            isProgrammaticFrame = true
+            window.setFrame(frame, display: false)
+            isProgrammaticFrame = false
+        }
+        window.alphaValue = overlay ? 0.97 : 1
+        window.orderFrontRegardless()
+        if focusInput {
+            window.makeKey()
+            root.focusInput()
+        }
+    }
+
+    func hide(userInitiated: Bool) {
+        root.closeContextPopover()
+        if userInitiated { userHidden = true }
+        stopFollowTimer()
+        guard window.isVisible else { return }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            window.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self else { return }
+            // A show() during the fade wins.
+            guard window.alphaValue < 0.05 else { return }
+            window.orderOut(nil)
+            window.alphaValue = overlay ? 0.97 : 1
+            Log.write("panel: hidden")
+        })
+    }
+
+    /// Hotkey path: capture the selection *before* the panel takes focus, then
+    /// toggle. Never activates Notion, so it is safe while Chrome is frontmost.
+    func hotkeyPressed() {
+        if window.isVisible, window.isKeyWindow {
+            hide(userInitiated: true)
+            return
+        }
+        if !window.isVisible, tracker.isFrontmost, AX.isTrusted, let pid = tracker.pid {
+            let capture = SelectionCapture.capture(pid: pid, restore: true)
+            if let text = capture.text, !text.isEmpty {
+                pendingSelection = text
+                root.setSelection(text)
+                Log.write("panel: hotkey captured selection \(text.count) chars in \(Int(capture.ms)) ms")
+            }
+        }
+        toggle()
+    }
+
+    func toggle() {
+        if window.isVisible, window.isKeyWindow {
+            hide(userInitiated: true)
+        } else if window.isVisible {
+            window.makeKey()
+            root.focusInput()
+        } else {
+            show(focusInput: true)
+        }
+    }
+
+    func notionActivated() {
+        Log.write("activate: Notion visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) exception=\(focusException) hidden=\(userHidden) appActive=\(NSApp.isActive)")
+        guard !userHidden else { return }
+        // Coming back to Notion ends the "still typing" exception: the next
+        // switch to another app hides the panel again.
+        focusException = false
+        if !window.isVisible {
+            show(focusInput: false)
+        } else if root.isInputFocused, !window.isKeyWindow {
+            // Drop the stale field editor so a later switch is judged fresh.
+            window.makeFirstResponder(nil)
+            Log.write("panel: Notion activated; cleared input focus")
+        }
+    }
+
+    func otherAppActivated(bundleID: String?) {
+        Log.write("activate: \(bundleID ?? "nil") visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) exception=\(focusException) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
+        guard bundleID != Bundle.main.bundleIdentifier else { return }
+        let decision = VisibilityPolicy.onOtherAppActivated(
+            pinned: pinned,
+            visible: window.isVisible,
+            isKeyWindow: window.isKeyWindow,
+            inputFocused: root.isInputFocused)
+        switch decision {
+        case .stayHidden, .stayPinned:
+            return
+        case .stayTyping:
+            focusException = true
+            Log.write("panel: typing in the input; staying visible for this switch")
+        case .hide:
+            focusException = false
+            hide(userInitiated: false)
+        }
+    }
+
+    func notionTerminated() {
+        stopFollowTimer()
+        observer?.stop()
+        observer = nil
+        if window.isVisible { hide(userInitiated: false) }
+    }
+
+    /// Headless layout smoke test (`sidecar --self-check`): builds the panel,
+    /// lays it out expanded and collapsed, and reports ambiguous views.
+    func selfCheck() {
+        let expanded = NSRect(x: 100, y: 100, width: store.config.panel.width, height: 700)
+        window.setFrame(expanded, display: false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let report = root.layoutReport()
+        print("panel self-check: subviews=\(report.subviews) ambiguous=\(report.ambiguous.count) size=\(Int(window.frame.width))x\(Int(window.frame.height))")
+        for name in report.ambiguous { print("  ambiguous: \(name)") }
+
+        root.setCollapsed(true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.setCollapsed(false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        print("panel self-check: collapsed/expanded toggle ok")
+
+        if !report.ambiguous.isEmpty {
+            exit(2)
+        }
+    }
+
+    var isPinned: Bool { pinned }
+    var isVisible: Bool { window.isVisible }
+
+    func togglePin() {
+        pinned.toggle()
+        store.config.panel.pinned = pinned
+        store.save()
+        root.setPinned(pinned)
+        if pinned {
+            if !window.isVisible { show(focusInput: false) }
+        } else if VisibilityPolicy.onUnpin(visible: window.isVisible,
+                                           notionFrontmost: tracker.isFrontmost,
+                                           isKeyWindow: window.isKeyWindow) == .hide {
+            // Unpinning while another app is frontmost should take effect now,
+            // not at the next app switch.
+            Log.write("panel: unpinned while another app is frontmost; hiding")
+            hide(userInitiated: false)
+        }
+        Log.write("panel: pinned = \(pinned)")
+    }
+
+    // MARK: - Collapse
+
+    func collapse() {
+        guard !collapsed else { return }
+        Log.write("panel: collapse")
+        collapsed = true
+        root.closeContextPopover()
+        root.setCollapsed(true)
+        if let key = memoryKey {
+            entry.collapsed = true
+            memory.save(entry, for: key)
+        }
+        applyPlacement(force: true)
+    }
+
+    func expand() {
+        guard collapsed else { return }
+        Log.write("panel: expand")
+        collapsed = false
+        root.setCollapsed(false)
+        if let key = memoryKey {
+            entry.collapsed = false
+            memory.save(entry, for: key)
+        }
+        applyPlacement(force: true)
+        window.makeKey()
+        root.focusInput()
+    }
+
+    // MARK: - Follow
+
+    private func attachObserver() {
+        guard let pid = tracker.pid else { return }
+        if observer == nil {
+            observer = AXWindowObserver(pid: pid) { [weak self] in
+                self?.scheduleReposition()
+            }
+            observer?.start()
+            Log.write("panel: AX observer attached to pid \(pid)")
+        } else {
+            observer?.refreshWindows()
+        }
+    }
+
+    private func startFollowTimer() {
+        guard followTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        followTimer = timer
+    }
+
+    private func stopFollowTimer() {
+        followTimer?.invalidate()
+        followTimer = nil
+    }
+
+    private func tick() {
+        guard tracker.isRunning else {
+            notionTerminated()
+            return
+        }
+        if observer == nil { attachObserver() }
+        applyPlacement(force: false)
+        updateTitleIfNeeded()
+        updateTrustBanner()
+    }
+
+    private func scheduleReposition() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastRepositionTime >= 1.0 / 60.0 else { return }
+        lastRepositionTime = now
+        applyPlacement(force: false)
+    }
+
+    private func updateTitleIfNeeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastTitleTime >= 0.4 else { return }
+        lastTitleTime = now
+        let windowTitle = tracker.focusedWindowTitle()
+        let title = IdentityResolver.pageTitle(fromWindowTitle: windowTitle)
+        if title != lastPageTitle {
+            lastPageTitle = title
+            lastPageID = nil
+            root.setPageTitle(title)
+            // A new window title means a different page view until identity
+            // says otherwise; never leave the old page's context state behind.
+            root.setFooterPageID(nil)
+            root.setContextState(.notInContext)
+            if store.config.session.scope == "global", let title = title, !title.isEmpty {
+                root.appendAssistantNotice(L10n.t("context.switched", title))
+            }
+            resolveIdentity(for: title)
+        }
+    }
+
+    private func resolveIdentity(for title: String?) {
+        identityTask?.cancel()
+        guard let title else { return }
+        if let cached = identityCache[title] {
+            applyIdentity(cached)
+            return
+        }
+        if let warm = notion.identity(windowTitle: title),
+           warm.pageID != nil || warm.isCollection {
+            identityCache[title] = warm
+            applyIdentity(warm)
+            Log.write("identity: warm store title=\(title) page=\(warm.pageID ?? "collection")")
+            return
+        }
+        identityTask = Task { [weak self] in
+            let summary = await Task.detached(priority: .utility) {
+                NotionContext.resolveIdentity(windowTitle: title)
+            }.value
+            guard !Task.isCancelled, let self, self.lastPageTitle == title,
+                  let summary else { return }
+            self.identityCache[title] = summary
+            self.applyIdentity(summary)
+        }
+    }
+
+    private func applyIdentity(_ summary: NotionContext.IdentitySummary) {
+        lastPageID = summary.pageID
+        if store.config.session.scope == "page" {
+            switchToPage(summary.pageID)
+            checkNotionMCPIfNeeded()
+            Log.write("identity: title=\(lastPageTitle ?? "nil") page=\(summary.pageID ?? "nil") collection=\(summary.isCollection)")
+            return
+        }
+        checkNotionMCPIfNeeded()
+        root.setFooterPageID(summary.pageID)
+        switch root.currentContextState {
+        case .inContext, .compacted, .suppressed:
+            break
+        case .willInject, .notInContext:
+            guard let pageID = summary.pageID else {
+                root.setContextState(.notInContext)
+                break
+            }
+            // Coming back to a page that this session already carries must not
+            // look like a fresh injection (and must not re-send the document).
+            if injectionOptOut || suppressedPages.contains(pageID) {
+                root.setContextState(.suppressed)
+            } else if let injectedAt = injectedPages[pageID],
+                      !(summary.lastEdited.map { $0 > injectedAt + 0.5 } ?? false) {
+                root.setContextState(compactedPages.contains(pageID) ? .compacted : .inContext)
+            } else {
+                root.setContextState(.willInject)
+            }
+        }
+        Log.write("identity: title=\(lastPageTitle ?? "nil") page=\(summary.pageID ?? "nil") collection=\(summary.isCollection)")
+    }
+
+    private func updateTrustBanner() {
+        root.showTrustBanner(!AX.isTrusted)
+    }
+
+    // MARK: - Placement
+
+    private func applyPlacement(force: Bool) {
+        // Never fight the user mid-drag.
+        if !force, NSEvent.pressedMouseButtons != 0 { return }
+        guard let axFrame = tracker.focusedWindowFrame() else { return }
+
+        let notion = PanelPlacement.appKitFrame(fromAX: axFrame, primaryHeight: primaryHeight)
+        if let host = screen(containing: notion) {
+            currentScreen = host.frame
+            screenVisibleFrame = host.visibleFrame
+        } else if screenVisibleFrame.isEmpty {
+            return
+        }
+        lastNotionRect = notion
+
+        let key = PanelMemoryStore.bucketKey(bundleID: NotionTracker.bundleID,
+                                             windowSize: notion.size)
+        if memoryKey != key {
+            memoryKey = key
+            let saved = memory.entry(for: key)
+            entry = saved ?? PanelMemoryEntry(width: store.config.panel.width,
+                                              collapsed: collapsed)
+            entry.width = min(max(entry.width, store.config.panel.minWidth),
+                              store.config.panel.maxWidth)
+            if collapsed != entry.collapsed {
+                collapsed = entry.collapsed
+                root.setCollapsed(collapsed)
+            }
+            Log.write("panel: layout bucket \(key) width=\(Int(entry.width)) collapsed=\(collapsed)")
+        }
+
+        let geometry = PanelGeometry(width: entry.width,
+                                     minWidth: store.config.panel.minWidth,
+                                     maxWidth: store.config.panel.maxWidth,
+                                     heightRatio: store.config.panel.heightRatio,
+                                     gap: store.config.panel.gap)
+        let result = PanelPlacement.placement(notion: notion,
+                                              screen: screenVisibleFrame,
+                                              geometry: geometry,
+                                              offset: entry.offset,
+                                              collapsed: collapsed)
+
+        if result.overlays != overlay {
+            overlay = result.overlays
+            if window.isVisible { window.alphaValue = overlay ? 0.97 : 1 }
+        }
+
+        let target = result.frame
+        let current = window.frame
+        if !force,
+           abs(target.minX - current.minX) < 0.5,
+           abs(target.minY - current.minY) < 0.5,
+           abs(target.width - current.width) < 0.5,
+           abs(target.height - current.height) < 0.5 {
+            return
+        }
+
+        isProgrammaticFrame = true
+        window.setFrame(target, display: false)
+        isProgrammaticFrame = false
+        if trace {
+            let dx = target.minX - notion.maxX
+            Log.write("trace place notion=\(fmt(notion)) panel=\(fmt(target)) dx=\(String(format: "%.1f", dx)) overlay=\(overlay) collapsed=\(collapsed)")
+        }
+    }
+
+    private func fmt(_ r: CGRect) -> String {
+        String(format: "%.1f,%.1f %.1fx%.1f", r.minX, r.minY, r.width, r.height)
+    }
+
+    private var primaryHeight: CGFloat {
+        let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
+        return primary?.frame.height ?? 1440
+    }
+
+    private func screen(containing rect: CGRect) -> NSScreen? {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        if let match = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+            return match
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    // MARK: - Remembered frame
+
+    private func recordFrame() {
+        guard !isProgrammaticFrame, !collapsed else { return }
+        guard lastNotionRect.width > 0, !screenVisibleFrame.isEmpty,
+              let key = memoryKey else { return }
+        let geometry = PanelGeometry(width: entry.width,
+                                     minWidth: store.config.panel.minWidth,
+                                     maxWidth: store.config.panel.maxWidth,
+                                     heightRatio: store.config.panel.heightRatio,
+                                     gap: store.config.panel.gap)
+        let base = PanelPlacement.placement(notion: lastNotionRect,
+                                            screen: screenVisibleFrame,
+                                            geometry: geometry,
+                                            offset: .zero,
+                                            collapsed: false)
+        entry.offsetX = Double(window.frame.minX - base.frame.minX)
+        entry.offsetY = Double(window.frame.minY - base.frame.minY)
+        entry.width = Double(window.frame.width)
+        entry.collapsed = false
+        memory.save(entry, for: key)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        recordFrame()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        recordFrame()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        // Any explicit focus means the panel should stay until dismissed, and
+        // any typing exception is moot while the panel is the key window.
+        userHidden = false
+        focusException = false
+        Log.write("panel: became key appActive=\(NSApp.isActive)")
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        Log.write("panel: resigned key")
+    }
+
+    // MARK: - Accessibility prompt
+
+    static func openAccessibilitySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+
+// MARK: - Chat
+
+extension PanelController {
+    private func wireChat() {
+        chat.onSessionCreated = { [weak self] id, title, agent in
+            guard let self else { return }
+            self.registry.upsert(PanelSessionRecord(
+                id: id, title: title, pageID: self.lastPageID, agent: agent,
+                model: self.root.selectedModel?.display, updated: Date().timeIntervalSince1970,
+                injected: false, compacted: false, preview: nil,
+                modelID: nil, modelProvider: nil))
+            if let page = self.lastPageID { self.pageSessionIDs[page] = id }
+        }
+        chat.onAssistantStart = { [weak self] in
+            self?.root.beginAssistantMessage()
+        }
+        chat.onAssistantDiscard = { [weak self] in
+            self?.root.discardAssistantMessage()
+        }
+        chat.onDelta = { [weak self] delta in
+            self?.root.appendAssistantDelta(delta)
+        }
+        chat.onRender = { [weak self] markdown, final in
+            self?.root.renderAssistantMessage(markdown, final: final)
+        }
+        chat.onUsage = { [weak self] usage in
+            self?.root.setUsage(usage)
+        }
+        chat.onStreamingChanged = { [weak self] streaming in
+            self?.root.setStreaming(streaming)
+        }
+        chat.onAgentModel = { [weak self] agent, modelText in
+            self?.root.setAgent(agent)
+            // `modelText` is the display form; the full ref comes from the
+            // session's event model below.
+        }
+        chat.onModelResolved = { [weak self] model in
+            guard let self else { return }
+            self.resolvedModel = model
+            self.root.showActualModel(model)
+            // The first turn's step event arrives after the send returns, so
+            // fill the model into the record here rather than at send time.
+            if let id = self.chat.sessionID {
+                self.registry.update(id: id) {
+                    $0.modelID = model.id
+                    $0.modelProvider = model.providerID
+                    $0.model = model.display
+                }
+            }
+        }
+        chat.onNotice = { [weak self] text in
+            self?.root.appendAssistantNotice(text)
+        }
+        chat.onError = { [weak self] text in
+            self?.root.appendAssistantNotice(text, error: true, retry: true)
+        }
+        chat.onPermission = { [weak self] request in
+            guard let self else { return }
+            if self.collapsed {
+                self.expand()
+            } else if !self.window.isVisible {
+                self.show(focusInput: false)
+            }
+            self.root.showPermission(action: request.action)
+            Log.write("permission: asked for \(request.action)")
+        }
+        chat.onPermissionResolved = { [weak self] in
+            self?.root.hidePermission()
+        }
+        chat.onToolActivity = { [weak self] name in
+            guard let name else { return }
+            Log.write("tool: using \(name)")
+            self?.root.showTool(name)
+        }
+        chat.onToolEnded = { [weak self] in
+            self?.root.hideTool()
+        }
+        chat.onToolCard = { [weak self] name, status, ms in
+            self?.root.appendToolCard(name, status: status, ms: ms)
+        }
+        chat.onReasoningStart = { [weak self] in self?.root.beginReasoning() }
+        chat.onReasoningDelta = { [weak self] delta in self?.root.appendReasoning(delta) }
+        chat.onReasoningEnd = { [weak self] in self?.root.endReasoning() }
+        chat.onCompaction = { [weak self] in
+            guard let self else { return }
+            if let pageID = self.lastPageID { self.compactedPages.insert(pageID) }
+            if self.lastPageID != nil { self.root.setContextState(.compacted) }
+        }
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    private func retryLast() {
+        guard !chat.streaming, let text = lastUserText else { return }
+        Log.write("chat: retry last prompt")
+        root.appendAssistantNotice(L10n.t("notice.retrying"))
+        send(text, appendUser: false)
+    }
+
+    private func send(_ text: String, appendUser: Bool = true) {
+        guard !chat.streaming else { return }
+        lastUserText = text
+        checkNotionMCPIfNeeded()
+        if appendUser { root.appendUserMessage(text) }
+        Log.write("panel: send \(text.count) chars")
+
+        let windowTitle = tracker.focusedWindowTitle()
+        // The viewport is only materialised for the visible list, so it is the
+        // one layer that still works for database windows and long pages.
+        let viewport = tracker.pid.flatMap { pid -> String? in
+            guard AX.isTrusted else { return nil }
+            let result = AX.viewportText(pid: pid, maxChars: 4_000)
+            return result.text.isEmpty ? nil : result.text
+        }
+        let snapshot = notion.snapshot(windowTitle: windowTitle,
+                                       selection: pendingSelection,
+                                       viewport: viewport,
+                                       maxDocumentChars: store.config.context.maxDocChars)
+        if let title = snapshot.title {
+            lastPageTitle = title
+            root.setPageTitle(title)
+        }
+        if store.config.session.scope == "page", let active = activePageID,
+           let current = snapshot.pageID, active != current {
+            root.appendAssistantNotice(L10n.t("history.switch_page", lastPageTitle ?? "this page"))
+            Log.write("page: send blocked; viewing \(active) while Notion is on \(current)")
+            return
+        }
+        if activePageID == nil { activePageID = snapshot.pageID }
+        let previousPage = lastPageID
+        lastPageID = snapshot.pageID
+        root.setFooter(pageID: snapshot.pageID, blockID: snapshot.blockID)
+        let turn = turnCount + 1
+
+        // Injection state machine (plan §5.6): first turn for a page, a newer
+        // `lastEdited`, or a manual Re-inject. The chip can veto the automatic
+        // decision for the pending message; a declined page stays declined for
+        // this session until the user arms it again.
+        let declined = injectionOptOut || (snapshot.pageID.map { suppressedPages.contains($0) } ?? false)
+        var includeDocument = false
+        var pageUpdated = false
+        if !declined, let pageID = snapshot.pageID {
+            let injectedAt = injectedPages[pageID]
+            let edited = snapshot.lastEdited
+            if injectedAt == nil {
+                includeDocument = true
+            } else if let edited, let injectedAt, edited > injectedAt + 0.5 {
+                includeDocument = true
+                pageUpdated = true
+            }
+        }
+        if declined {
+            Log.write("context: user suppressed page text for this message")
+        }
+
+        if snapshot.schemaMismatch && !schemaWarned {
+            schemaWarned = true
+            root.appendAssistantNotice(L10n.t("notice.schema"))
+            Log.write("context: notion.db schema mismatch; document/outline skipped")
+        }
+        if snapshot.pageID == nil, snapshot.document == nil {
+            // Warn once per view instead of on every turn.
+            let key = snapshot.title ?? "\u{0}"
+            if warnedTitles.insert(key).inserted {
+                let messageKey = snapshot.isCollection ? "notice.database_view"
+                    : (snapshot.title == nil ? "notice.no_page_context" : "notice.page_not_indexed")
+                root.appendAssistantNotice(L10n.t(messageKey))
+            }
+        } else if pageUpdated {
+            root.appendAssistantNotice(L10n.t("notice.page_updated"))
+        }
+
+        let attachmentContexts = attachments.map {
+            AttachmentContext(title: $0.title, pageID: $0.id,
+                              markdown: $0.markdown, isPartial: $0.truncated)
+        }
+        let context = PromptContext(pageTitle: snapshot.title,
+                                    pageID: snapshot.pageID,
+                                    lastEdited: snapshot.lastEdited.map { Int($0 / 1000) },
+                                    outline: snapshot.outline,
+                                    document: includeDocument ? snapshot.document : nil,
+                                    viewport: viewport,
+                                    selection: snapshot.selection,
+                                    attachments: attachmentContexts,
+                                    documentIsPartial: snapshot.truncated)
+        let prompt = PromptBuilder.build(context: context, userText: text)
+        let agent = root.selectedAgent
+        let title = snapshot.title ?? "Notionalia"
+
+        // Selection and attachments are one-shot: they belong to this prompt.
+        pendingSelection = nil
+        root.setSelection(nil)
+        if !attachments.isEmpty {
+            Log.write("attachments: sending \(attachments.count) page(s), \(attachments.reduce(0) { $0 + $1.chars }) chars")
+            attachments.removeAll()
+            root.clearAttachments()
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await chat.send(prompt: prompt, agent: agent, model: self.modelOverride, title: title)
+                self.turnCount = turn
+                self.injectionOptOut = false
+                if let pageID = snapshot.pageID {
+                    if declined {
+                        self.suppressedPages.insert(pageID)
+                    } else if includeDocument {
+                        self.injectedPages[pageID] = snapshot.lastEdited ?? 0
+                        self.injectionRecords[pageID] = InjectionRecord(
+                            chars: snapshot.document?.count ?? 0,
+                            turn: turn,
+                            at: Date(),
+                            lastEdited: snapshot.lastEdited)
+                        self.compactedPages.remove(pageID)
+                    }
+                    if declined {
+                        self.root.setContextState(.suppressed)
+                    } else if self.compactedPages.contains(pageID) {
+                        self.root.setContextState(.compacted)
+                    } else if previousPage != pageID || includeDocument {
+                        self.root.setContextState(.inContext)
+                    }
+                }
+                if let id = self.chat.sessionID {
+                    if let page = snapshot.pageID { self.pageSessionIDs[page] = id }
+                    self.registry.upsert(PanelSessionRecord(
+                        id: id,
+                        title: title,
+                        pageID: snapshot.pageID,
+                        agent: agent,
+                        model: self.root.selectedModel?.display,
+                        updated: Date().timeIntervalSince1970,
+                        injected: snapshot.pageID.map { self.injectedPages[$0] != nil } ?? false,
+                        compacted: snapshot.pageID.map { self.compactedPages.contains($0) } ?? false,
+                        preview: text,
+                        modelID: (self.modelOverride ?? self.resolvedModel)?.id,
+                        modelProvider: (self.modelOverride ?? self.resolvedModel)?.providerID))
+                }
+                Log.write("chat: sent prompt \(prompt.count) chars (document=\(includeDocument), outline=\(snapshot.outline?.count ?? 0), viewport=\(viewport?.count ?? 0), edited=\(snapshot.lastEdited.map { Int($0) } ?? 0))")
+            } catch {
+                self.root.appendAssistantNotice(self.message(for: error), error: true, retry: true)
+                self.root.setStreaming(false)
+            }
+        }
+    }
+
+    // MARK: - Models
+
+    private func loadModelsIfNeeded() {
+        guard !CommandLine.arguments.contains("--self-check") else { return }
+        guard !modelsLoaded else { return }
+        modelsLoaded = true
+        Task { [weak self] in
+            do {
+                let client = try OpenCodeClient()
+                let directory = FileManager.default.homeDirectoryForCurrentUser.path
+                async let modelsTask = client.models(directory: directory)
+                async let providersTask = client.providers(directory: directory)
+                let models = try await modelsTask
+                let providers = try await providersTask
+                let sessions = (try? await client.sessions()) ?? []
+                let known = Set(models.map(\.key))
+                let last = sessions.sorted { $0.updated > $1.updated }
+                    .compactMap(\.model)
+                    .first { known.contains("\($0.providerID)/\($0.id)") }
+                guard let self else { return }
+                let names = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0.name) })
+                // "default" stays selected and carries the last-used model as a
+                // hint; the server keeps choosing, so we never pin a model the
+                // user did not pick.
+                self.root.configureModelMenu(models: models, providerNames: names,
+                                             selected: nil, defaultHint: last)
+                self.modelOverride = nil
+                Log.write("models: loaded \(models.count) models from \(providers.count) providers, last=\(last?.display ?? "nil")")
+            } catch {
+                Log.write("models: load failed: \(error.localizedDescription)")
+                guard let self else { return }
+                self.modelsLoaded = false
+            }
+        }
+    }
+
+    // MARK: - Attachments
+
+    private func showPagePicker() {
+        root.showPagePicker(
+            onQuery: { [weak self] query in
+                (self?.notion.searchPages(query) ?? []).map {
+                    PagePickerViewController.Page(id: $0.id, title: $0.title)
+                }
+            },
+            onPick: { [weak self] page in
+                self?.addAttachment(page)
+            })
+    }
+
+    private func addAttachment(_ page: PagePickerViewController.Page) {
+        guard !attachments.contains(where: { $0.id == page.id }) else { return }
+        guard let document = notion.attachment(pageID: page.id,
+                                               maxChars: store.config.context.maxDocChars) else {
+            root.appendAssistantNotice(L10n.t("attachments.unavailable"))
+            return
+        }
+        attachments.append(AttachmentItem(id: page.id,
+                                          title: document.title.isEmpty ? page.title : document.title,
+                                          markdown: document.markdown,
+                                          truncated: document.truncated))
+        let title = document.title.isEmpty ? page.title : document.title
+        root.addAttachment(id: page.id, title: title)
+        root.insertMention(title)
+        updateAttachmentTokens()
+        Log.write("attachments: added \(page.title) (\(document.markdown.count) chars, partial=\(document.truncated))")
+    }
+
+    private func removeAttachment(_ id: String) {
+        attachments.removeAll { $0.id == id }
+        root.removeAttachment(id: id)
+        updateAttachmentTokens()
+    }
+
+    private func updateAttachmentTokens() {
+        guard !attachments.isEmpty else {
+            root.setAttachmentTokens("")
+            return
+        }
+        let tokens = max(1, attachments.reduce(0) { $0 + $1.chars } / 4)
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        let text = formatter.string(from: NSNumber(value: tokens)) ?? "\(tokens)"
+        root.setAttachmentTokens(L10n.t("attachments.tokens", text))
+    }
+
+    // MARK: - Settings
+
+    func applySettings(agent: String, readOnly: Bool) {
+        root.setAgent(agent)
+        if self.readOnly != readOnly {
+            self.readOnly = readOnly
+            chat.setReadOnly(readOnly)
+            root.setReadOnly(readOnly)
+        }
+    }
+
+    // MARK: - Session cleanup
+
+    /// Deletes panel-workspace sessions that are old and not in the registry.
+    /// Conservative: registry sessions are never touched, and only sessions
+    /// older than a week are considered.
+    private func cleanupSessions() {
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/notionalia/workspace", isDirectory: true).path
+        let keep = Set(registry.records.map(\.id))
+        Task { [weak self] in
+            do {
+                let client = try OpenCodeClient()
+                let sessions = try await client.sessions(directory: directory)
+                let stale = OpenCodeClient.SessionCleanup.staleIDs(sessions, keeping: keep,
+                                                                   olderThanDays: 7)
+                guard !stale.isEmpty else { return }
+                for id in stale { try? await client.deleteSession(id) }
+                Log.write("cleanup: deleted \(stale.count) stale sidecar session(s) from \(sessions.count)")
+                _ = self
+            } catch {
+                Log.write("cleanup: skipped (\(error.localizedDescription))")
+            }
+        }
+    }
+
+    // MARK: - MCP health
+
+    private func checkNotionMCPIfNeeded() {
+        let now = Date()
+        guard now.timeIntervalSince(lastMCPCheck) > 60 else { return }
+        lastMCPCheck = now
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/notionalia/workspace", isDirectory: true).path
+        Task { [weak self] in
+            do {
+                let client = try OpenCodeClient()
+                let rows = try await client.mcpStatus(directory: directory)
+                guard let self else { return }
+                let notion = rows.first { $0.name == "notion" }
+                let healthy = notion?.status == "connected"
+                if healthy {
+                    self.mcpWarningShown = false
+                    return
+                }
+                if !self.mcpWarningShown {
+                    self.mcpWarningShown = true
+                    self.root.appendAssistantNotice(L10n.t("notice.mcp_offline"))
+                }
+                Log.write("mcp: notion status=\(notion?.status ?? "missing") \(notion?.error ?? "")")
+            } catch {
+                Log.write("mcp: status check failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Page scope
+
+    /// scope=page: each page keeps its own session. Switching pages stops the
+    /// current turn, replays the target page's latest session (if any) and
+    /// starts a fresh one otherwise.
+    private func switchToPage(_ pageID: String?) {
+        guard store.config.session.scope == "page" else { return }
+        if pageID == activePageID {
+            // Title-only change: keep the transcript, refresh the bar.
+            if let pageID {
+                root.setFooterPageID(pageID)
+                if suppressedPages.contains(pageID) {
+                    root.setContextState(.suppressed)
+                } else if compactedPages.contains(pageID) {
+                    root.setContextState(.compacted)
+                } else if injectedPages[pageID] != nil {
+                    root.setContextState(.inContext)
+                } else {
+                    root.setContextState(.willInject)
+                }
+            }
+            return
+        }
+        if chat.streaming { chat.stop() }
+        pageSwitchTask?.cancel()
+        chat.reset()
+        activePageID = pageID
+        attachments.removeAll()
+        root.clearAttachments()
+        pendingSelection = nil
+        root.setSelection(nil)
+        root.closeHistory()
+
+        mcpWarningShown = false
+        lastMCPCheck = .distantPast
+        guard let pageID else {
+            root.clearTranscript()
+            root.setFooterPageID(nil)
+            root.setContextState(.notInContext)
+            return
+        }
+        root.setFooterPageID(pageID)
+        guard let sessionID = pageSessionIDs[pageID], let record = registry.record(id: sessionID) else {
+            root.clearTranscript()
+            root.setContextState(.willInject)
+            Log.write("page: \(pageID) has no session yet")
+            return
+        }
+        // The body may or may not still be in that session; keep it gray and
+        // require an explicit Re-inject instead of silently resending it.
+        if record.injected {
+            suppressedPages.insert(pageID)
+            compactedPages.insert(pageID)
+            root.setContextState(.compacted)
+        } else {
+            root.setContextState(.notInContext)
+        }
+        root.clearTranscript()
+        pageSwitchTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let messages = try await self.chat.fetchMessages(sessionID: sessionID)
+                guard !Task.isCancelled, self.activePageID == pageID else { return }
+                self.chat.adopt(sessionID: sessionID)
+                self.root.setAgent(record.agent)
+                if let modelID = record.modelID, let provider = record.modelProvider,
+                   self.root.applyModel(ModelRef(id: modelID, providerID: provider)) {
+                    self.modelOverride = ModelRef(id: modelID, providerID: provider)
+                }
+                self.root.replayMessages(messages)
+                Log.write("page: restored \(sessionID) (\(messages.count) messages) for \(pageID) agent=\(record.agent)")
+            } catch {
+                guard !Task.isCancelled, self.activePageID == pageID else { return }
+                self.registry.remove(id: sessionID)
+                self.pageSessionIDs[pageID] = nil
+                self.chat.reset()
+                self.root.clearTranscript()
+                self.root.setContextState(.willInject)
+                Log.write("page: \(sessionID) unavailable; starting fresh")
+            }
+        }
+    }
+
+    // MARK: - History
+
+    private func openHistory(_ id: String) {
+        guard let record = registry.record(id: id) else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let messages = try await self.chat.fetchMessages(sessionID: id)
+                self.lastUserText = nil
+                self.attachments.removeAll()
+                self.root.clearAttachments()
+                self.pageSwitchTask?.cancel()
+                self.activePageID = record.pageID
+                self.lastPageID = record.pageID
+                if let page = record.pageID { self.pageSessionIDs[page] = id }
+                self.chat.adopt(sessionID: id)
+                self.root.setAgent(record.agent)
+                if let modelID = record.modelID, let provider = record.modelProvider,
+                   self.root.applyModel(ModelRef(id: modelID, providerID: provider)) {
+                    self.modelOverride = ModelRef(id: modelID, providerID: provider)
+                }
+                self.root.replayMessages(messages)
+                self.root.appendAssistantNotice(L10n.t("history.replayed"))
+                if let pageID = record.pageID {
+                    self.lastPageID = pageID
+                    self.root.setFooterPageID(pageID)
+                    // The page body may or may not still be in that session;
+                    // stay gray and let Re-inject be explicit.
+                    if record.injected {
+                        self.suppressedPages.insert(pageID)
+                        self.compactedPages.insert(pageID)
+                        self.root.setContextState(.compacted)
+                    } else {
+                        self.root.setContextState(.notInContext)
+                    }
+                }
+                self.registry.update(id: id) {
+                    $0.updated = Date().timeIntervalSince1970
+                    if $0.preview == nil,
+                       let first = messages.first(where: { $0.role == .user }) {
+                        let visible = PromptBuilder.visibleUserText(first.text)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !visible.isEmpty { $0.preview = visible }
+                    }
+                }
+                Log.write("history: adopted \(id) with \(messages.count) messages")
+            } catch {
+                self.registry.remove(id: id)
+                self.root.appendAssistantNotice(L10n.t("history.unavailable"), error: true)
+                Log.write("history: open failed for \(id): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Context chip
+
+    private func handleContextClick() {
+        switch root.currentContextState {
+        case .willInject:
+            injectionOptOut = true
+            root.setContextState(.suppressed)
+            Log.write("context: next message will not include the document")
+        case .suppressed:
+            injectionOptOut = false
+            if let pageID = lastPageID { suppressedPages.remove(pageID) }
+            root.setContextState(.willInject)
+            Log.write("context: next message will include the document")
+        case .notInContext:
+            injectionOptOut = false
+            root.setContextState(.willInject)
+            Log.write("context: injection armed")
+        case .inContext, .compacted:
+            showContextPopover()
+        }
+    }
+
+    private func showContextPopover() {
+        let pageID = lastPageID
+        var subtitle: String
+        if let pageID, let record = injectionRecords[pageID] {
+            let number = NumberFormatter()
+            number.numberStyle = .decimal
+            let chars = number.string(from: NSNumber(value: record.chars)) ?? "\(record.chars)"
+            subtitle = L10n.t("context.meta", chars, record.turn)
+            if let edited = record.lastEdited {
+                let formatter = RelativeDateTimeFormatter()
+                formatter.unitsStyle = .full
+                let when = formatter.localizedString(for: Date(timeIntervalSince1970: edited / 1000),
+                                                     relativeTo: Date())
+                subtitle += "\n" + L10n.t("context.meta_edited", when)
+            }
+        } else {
+            subtitle = L10n.t("context.meta_unknown")
+        }
+        if root.currentContextState == .compacted {
+            subtitle += "\n" + L10n.t("context.meta_compacted_line")
+        }
+        root.showContextMenu(title: lastPageTitle ?? L10n.t("context.no_page"), subtitle: subtitle)
+    }
+
+    private func startNewSessionFromPopover() {
+        if chat.streaming { chat.stop() }
+        chat.reset()
+        injectedPages.removeAll()
+        compactedPages.removeAll()
+        suppressedPages.removeAll()
+        injectionRecords.removeAll()
+        injectionOptOut = false
+        turnCount = 0
+        root.appendAssistantNotice(L10n.t("context.new_session_started"))
+        root.setContextState(lastPageTitle == nil ? .notInContext : .willInject)
+        Log.write("context: new session started from the chip popover")
+    }
+
+    private func message(for error: Error) -> String {
+        guard let error = error as? OpenCodeError else {
+            return L10n.t("notice.send_failed", "\(error)")
+        }
+        switch error {
+        case .credentialsMissing: return L10n.t("notice.server_missing")
+        case .unauthorized: return L10n.t("notice.unauthorized")
+        case .unreachable: return L10n.t("notice.server_unreachable")
+        case .http, .malformed: return L10n.t("notice.send_failed", error.localizedDescription)
+        }
+    }
+}

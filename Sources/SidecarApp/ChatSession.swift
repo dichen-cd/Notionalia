@@ -1,0 +1,523 @@
+import AppKit
+import SidecarCore
+
+/// Owns the OpenCode connection and the current chat turn.
+///
+/// One long-lived SSE connection feeds every turn; events are filtered by the
+/// active session id. Document injection is tracked per page here so M4 can
+/// replace it with the persisted `injected` state without touching the panel.
+@MainActor
+final class ChatSession {
+    var onAssistantStart: (() -> Void)?
+    var onAssistantDiscard: (() -> Void)?
+    var onDelta: ((String) -> Void)?
+    var onRender: ((String, Bool) -> Void)?
+    var onUsage: ((String) -> Void)?
+    var onStreamingChanged: ((Bool) -> Void)?
+    var onAgentModel: ((String, String) -> Void)?
+    var onModelResolved: ((ModelRef) -> Void)?
+    var onNotice: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+    var onCompaction: (() -> Void)?
+    var onSessionCreated: ((String, String, String) -> Void)?
+    var onPermission: ((PermissionRequest) -> Void)?
+    var onPermissionResolved: (() -> Void)?
+    var onToolActivity: ((String?) -> Void)?
+    var onToolEnded: (() -> Void)?
+    var onToolCard: ((String, String, Int) -> Void)?
+    var onReasoningStart: (() -> Void)?
+    var onReasoningDelta: ((String) -> Void)?
+    var onReasoningEnd: (() -> Void)?
+
+    private var toolStartedAt: Date?
+    private var toolName: String?
+    private var segmentHasContent = false
+    private var reasoningOpen = false
+
+    struct PermissionRequest: Sendable, Equatable {
+        let id: String
+        let action: String
+    }
+
+    /// Set by PanelController from the lock switch. The session's permission
+    /// ruleset enforces it server-side; the event handler below is a fallback.
+    var isReadOnly = true
+
+    private var pendingPermission: PermissionRequest?
+    private var deniedPermission = false
+    private var blockedNoticeShown = false
+
+    private(set) var sessionID: String?
+    private(set) var streaming = false
+
+    private var client: OpenCodeClient?
+    private var eventTask: Task<Void, Never>?
+    private var accumulator = StreamAccumulator()
+    private var idleTimer: Timer?
+    private var stallTimer: Timer?
+    private var streamConnected = false
+    private var lastEventAt = Date()
+    private var injected = Set<String>()
+    private var firstTokenLogged = false
+
+    let directory: String = {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/notionalia/workspace", isDirectory: true)
+        try? FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        return path.path
+    }()
+
+    // MARK: - Connection
+
+    private func connect() throws -> OpenCodeClient {
+        if let client { return client }
+        let created = try OpenCodeClient()
+        client = created
+        Log.write("chat: client ready for \(created.credentials.baseURL.absoluteString)")
+        return created
+    }
+
+    /// Starts the SSE loop once. Reconnects with a capped backoff and tells the
+    /// UI when it comes back, so a spinner never survives a dropped stream.
+    private func ensureEventStream() {
+        guard eventTask == nil, let client else { return }
+        eventTask = Task { [weak self] in
+            var delay: UInt64 = 300_000_000
+            while !Task.isCancelled {
+                do {
+                    let stream = client.eventStream()
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        if self?.streamConnected != true {
+                            Log.write("chat: event stream connected")
+                        }
+                        self?.streamConnected = true
+                        self?.lastEventAt = Date()
+                        self?.handle(event)
+                    }
+                    if Task.isCancelled { break }
+                    Log.write("chat: event stream closed")
+                } catch is CancellationError {
+                    break
+                } catch {
+                    if Task.isCancelled { break }
+                    Log.write("chat: event stream error: \(error.localizedDescription)")
+                }
+                self?.streamConnected = false
+                // A dropped stream during a turn leaves no terminal event
+                // coming, so end the turn instead of spinning forever.
+                if let self, self.streaming {
+                    self.finishTurn(notice: nil, error: L10n.t("notice.stream_lost"))
+                }
+                if self == nil { break }
+                try? await Task.sleep(nanoseconds: delay)
+                delay = min(delay * 2, 2_000_000_000)
+            }
+        }
+    }
+
+    private func requireSession(agent: String, title: String) async throws -> String {
+        if let sessionID { return sessionID }
+        let client = try connect()
+        let id = try await client.createSession(directory: directory,
+                                                title: title.isEmpty ? "Notionalia" : title,
+                                                agent: agent)
+        sessionID = id
+        injected.removeAll()
+        Log.write("chat: session created \(id) agent=\(agent) dir=\(directory)")
+        onSessionCreated?(id, title, agent)
+        await applySessionPermissions(id)
+        ensureEventStream()
+        return id
+    }
+
+    // MARK: - Sending
+
+    func needsDocument(pageID: String?) -> Bool {
+        guard let pageID else { return true }
+        return !injected.contains(pageID)
+    }
+
+    func markDocumentInjected(pageID: String?) {
+        if let pageID { injected.insert(pageID) }
+    }
+
+    func send(prompt: String, agent: String, model: ModelRef?, title: String) async throws {
+        let client = try connect()
+        let id = try await requireSession(agent: agent, title: title)
+        if streaming {
+            throw OpenCodeError.malformed("another turn is still running")
+        }
+        accumulator.reset()
+        segmentHasContent = false
+        reasoningOpen = false
+        firstTokenLogged = false
+        deniedPermission = false
+        blockedNoticeShown = false
+        streaming = true
+        onStreamingChanged?(true)
+        startStallWatchdog()
+        do {
+            try await client.setAgent(agent, sessionID: id)
+            if let sessionID {
+                await applySessionPermissions(sessionID)
+            }
+            if let model {
+                try await client.setModel(model, sessionID: id)
+            }
+            try await client.prompt(sessionID: id, text: prompt)
+            // Only create the bubble once the prompt is accepted; a failed
+            // POST must not leave an empty assistant message behind.
+            onAssistantStart?()
+            Log.write("chat: prompt accepted session=\(id) chars=\(prompt.count)")
+        } catch {
+            streaming = false
+            onStreamingChanged?(false)
+            throw error
+        }
+    }
+
+    func setReadOnly(_ flag: Bool) {
+        isReadOnly = flag
+        if let sessionID, self.client != nil {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.applySessionPermissions(sessionID)
+            }
+        }
+    }
+
+    /// Read-only denies every Notion tool; reads are then re-allowed. Write
+    /// mode allows writes outright: the panel lock is the gate.
+    private func applySessionPermissions(_ sessionID: String) async {
+        guard let client else { return }
+        var rules: [[String: String]] = [[
+            "action": "notion_*", "resource": "*",
+            "effect": isReadOnly ? "deny" : "allow",
+        ]]
+        for tool in ["notion_notion-fetch", "notion_notion-search",
+                     "notion_notion-memory-search"] {
+            rules.append(["action": tool, "resource": "*", "effect": "allow"])
+        }
+        do {
+            try await client.updateSessionPermissions(sessionID: sessionID, permissions: rules)
+            Log.write("permissions: session \(sessionID) -> \(isReadOnly ? "read-only (deny writes)" : "write (allow)")")
+        } catch {
+            Log.write("permissions: session update failed: \(error.localizedDescription)")
+        }
+    }
+
+    func respondPermission(_ decision: String) {
+        guard let request = pendingPermission else { return }
+        if decision == "reject" {
+            deniedPermission = true
+            onNotice?(L10n.t("notice.write_denied"))
+        }
+        reply(request, decision: decision)
+    }
+
+    func rejectPendingPermission() {
+        guard let request = pendingPermission else { return }
+        reply(request, decision: "reject", message: "Turn ended before approval")
+    }
+
+    /// Notion read tools (fetch/search/get/list/query/…) are safe in both
+    /// modes; only writes should ask or be blocked.
+    private static func isReadOnlyNotionTool(_ action: String) -> Bool {
+        guard action.lowercased().contains("notion") else { return false }
+        let lowered = action.lowercased()
+        let markers = ["fetch", "search", "get", "list", "query", "retrieve",
+                       "read", "describe", "find"]
+        return markers.contains { lowered.contains($0) }
+    }
+
+    private func reply(_ request: PermissionRequest, decision: String, message: String? = nil) {
+        guard let client, let sessionID else { return }
+        if pendingPermission?.id == request.id {
+            pendingPermission = nil
+            onPermissionResolved?()
+        }
+        Task {
+            do {
+                try await client.replyPermission(sessionID: sessionID,
+                                                 requestID: request.id,
+                                                 decision: decision,
+                                                 message: message)
+                Log.write("permission: replied \(decision) to \(request.id) (\(request.action))")
+            } catch {
+                Log.write("permission: reply failed for \(request.id): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Resume a session from history: the server owns the conversation, we just
+    /// point at it and let the next turn continue.
+    func adopt(sessionID: String) {
+        onToolEnded?()
+        deniedPermission = false
+        pendingPermission = nil
+        onPermissionResolved?()
+        if client == nil { client = try? OpenCodeClient() }
+        self.sessionID = sessionID
+        if let client { Task { await applySessionPermissions(sessionID) } }
+        accumulator.reset()
+        idleTimer?.invalidate()
+        stallTimer?.invalidate()
+        stallTimer = nil
+        streaming = false
+        onStreamingChanged?(false)
+        ensureEventStream()
+        Log.write("chat: adopted session \(sessionID)")
+    }
+
+    func fetchMessages(sessionID: String) async throws -> [ChatMessage] {
+        let client = try connect()
+        return try await client.messages(sessionID: sessionID)
+    }
+
+    func stop() {
+        rejectPendingPermission()
+        guard let client, let sessionID else { return }
+        Log.write("chat: stop requested")
+        Task {
+            do {
+                _ = try await client.interrupt(sessionID: sessionID)
+            } catch {
+                Log.write("chat: interrupt failed: \(error.localizedDescription)")
+            }
+        }
+        finishTurn(notice: L10n.t("notice.stopped"))
+    }
+
+    func reset() {
+        onToolEnded?()
+        rejectPendingPermission()
+        sessionID = nil
+        stallTimer?.invalidate()
+        stallTimer = nil
+        injected.removeAll()
+        accumulator.reset()
+        idleTimer?.invalidate()
+        streaming = false
+        onStreamingChanged?(false)
+        Log.write("chat: new session next turn")
+    }
+
+    // MARK: - Events
+
+    private func handle(_ event: ChatEvent) {
+        guard let sessionID else { return }
+        if let eventSession = event.sessionID, eventSession != sessionID { return }
+
+        switch event.type {
+        case "session.step.started":
+            if let agent = event.agent, let model = event.model {
+                onAgentModel?(agent, model.display)
+                onModelResolved?(model)
+            }
+
+        case "session.text.started":
+            guard streaming else { return }
+            if !accumulator.text.isEmpty {
+                onRender?(accumulator.text, true)
+                onAssistantStart?()
+            }
+            accumulator.reset()
+
+        case "session.reasoning.started":
+            guard streaming else { return }
+            if !accumulator.text.isEmpty {
+                onRender?(accumulator.text, true)
+                onAssistantStart?()
+                accumulator.reset()
+            }
+            segmentHasContent = true
+            reasoningOpen = true
+            onReasoningStart?()
+
+        case "session.reasoning.delta":
+            guard streaming, let delta = event.delta else { return }
+            segmentHasContent = true
+            onReasoningDelta?(delta)
+
+        case "session.reasoning.ended":
+            reasoningOpen = false
+            onReasoningEnd?()
+
+        case "session.text.delta":
+            guard streaming, let delta = event.delta else { return }
+            segmentHasContent = true
+            accumulator.appendDelta(delta, at: Date().timeIntervalSince1970)
+            onDelta?(delta)
+            scheduleIdleRender()
+            if !firstTokenLogged {
+                firstTokenLogged = true
+                Log.write("chat: first text delta")
+            }
+
+        case "session.text.ended":
+            guard streaming else { return }
+            idleTimer?.invalidate()
+            accumulator.end(fullText: event.text, at: Date().timeIntervalSince1970)
+            onRender?(accumulator.text, true)
+
+        case "session.usage.updated":
+            if let usage = event.tokens {
+                let cost = event.cost.map { String(format: " · $%.4f", $0) } ?? ""
+                onUsage?("↑\(usage.input) · ↓\(usage.output)\(cost)")
+            }
+
+        case "session.execution.succeeded":
+            deniedPermission = false
+            finishTurn(notice: nil)
+
+        case "session.execution.failed":
+            finishTurn(notice: nil, error: failureMessage(event))
+
+        case "session.execution.interrupted":
+            let notice = deniedPermission ? nil : L10n.t("notice.stopped")
+            deniedPermission = false
+            finishTurn(notice: notice)
+
+        case "session.compaction.ended":
+            Log.write("chat: context compacted by the server")
+            onCompaction?()
+            onNotice?(L10n.t("notice.compacted"))
+
+        case "session.tool.input.started", "session.tool.called":
+            if toolStartedAt == nil { toolStartedAt = Date() }
+            if let name = event.tool {
+                toolName = name
+                onToolActivity?(name)
+            } else if toolStartedAt != nil, toolName == nil {
+                onToolActivity?(nil)
+            }
+
+        case "session.tool.success", "session.tool.failed":
+            let ms = toolStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+            let name = event.tool ?? toolName
+            toolStartedAt = nil
+            toolName = nil
+            onToolEnded?()
+            if let name {
+                onToolCard?(name, event.type == "session.tool.success" ? "done" : "failed", ms)
+            }
+
+        case "permission.asked":
+            guard streaming, let id = event.permissionID else { return }
+            let rawAction = event.permissionAction ?? "notion_write"
+            let action = rawAction.replacingOccurrences(of: "notion_", with: "")
+            let request = PermissionRequest(id: id, action: action)
+            let isNotion = rawAction.lowercased().contains("notion")
+            if isNotion {
+                if Self.isReadOnlyNotionTool(rawAction) {
+                    reply(request, decision: "once", message: "Notion read")
+                    return
+                }
+                if isReadOnly {
+                    deniedPermission = true
+                    if !blockedNoticeShown {
+                        blockedNoticeShown = true
+                        onNotice?(L10n.t("notice.write_blocked"))
+                    }
+                    reply(request, decision: "reject", message: "Sidecar is read-only")
+                } else {
+                    // The lock is the gate: unlocked means writes may proceed
+                    // without another card on every tool call.
+                    Log.write("permission: auto-allow notion write \(rawAction)")
+                    reply(request, decision: "once", message: "Write mode")
+                }
+                return
+            }
+            // Non-Notion tools are rare; keep a manual card for those.
+            pendingPermission = request
+            onPermission?(request)
+
+        case "permission.replied":
+            if pendingPermission != nil {
+                // Another OpenCode client (e.g. the TUI) answered the shared
+                // request before the panel did.
+                pendingPermission = nil
+                onPermissionResolved?()
+                onNotice?(L10n.t("notice.permission_external"))
+            }
+
+        default:
+            break
+        }
+    }
+
+    /// If the stream is connected but silent (no first event, or a terminal
+    /// event never arrives), end the turn with an actionable error.
+    private func startStallWatchdog() {
+        stallTimer?.invalidate()
+        lastEventAt = Date()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.streaming else { return }
+                if self.pendingPermission != nil { return }
+                if Date().timeIntervalSince(self.lastEventAt) > 45 {
+                    self.finishTurn(notice: nil, error: L10n.t("notice.no_response"))
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        stallTimer = timer
+    }
+
+    private func scheduleIdleRender() {
+        idleTimer?.invalidate()
+        let timer = Timer(timeInterval: RenderPolicy.idleInterval, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.accumulator.text.isEmpty else { return }
+                Log.write("chat: idle render \(self.accumulator.text.count) chars")
+                self.onRender?(self.accumulator.text, false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        idleTimer = timer
+    }
+
+    /// 429/401 from the provider carry actionable text; surface it verbatim
+    /// instead of the generic "the model stopped with an error".
+    private func failureMessage(_ event: ChatEvent) -> String {
+        if event.errorType == "provider.free-limit" || event.errorStatus == 429 {
+            return L10n.t("notice.free_limit")
+        }
+        if event.errorStatus == 401 || event.errorStatus == 403 {
+            return L10n.t("notice.unauthorized")
+        }
+        if let message = event.errorMessage, !message.isEmpty {
+            let lowered = message.lowercased()
+            if lowered.contains("mcp") && lowered.contains("notion") {
+                return L10n.t("notice.mcp_offline")
+            }
+            return L10n.t("notice.turn_failed_detail", message)
+        }
+        return L10n.t("notice.turn_failed")
+    }
+
+    private func finishTurn(notice: String?, error: String? = nil) {
+        if reasoningOpen {
+            reasoningOpen = false
+            onReasoningEnd?()
+        }
+        toolStartedAt = nil
+        toolName = nil
+        onToolEnded?()
+        idleTimer?.invalidate()
+        stallTimer?.invalidate()
+        stallTimer = nil
+        guard streaming else { return }
+        streaming = false
+        onStreamingChanged?(false)
+        if accumulator.text.isEmpty && !segmentHasContent {
+            onAssistantDiscard?()
+        } else if !accumulator.text.isEmpty {
+            onRender?(accumulator.text, true)
+        }
+        if let notice { onNotice?(notice) }
+        if let error { onError?(error) }
+        Log.write("chat: turn finished\(error.map { " — \($0)" } ?? notice.map { " — \($0)" } ?? "")")
+    }
+}

@@ -1,0 +1,7 @@
+<!-- Menu-bar mark: the app icon's front panel as a solid tile with the N
+     knocked out (even-odd). A template image, so macOS tints it for light,
+     dark and highlighted menu bars. Deliberately inverted relative to a plain
+     outlined N box so it is not mistaken for Notion's own menu bar item. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18">
+  <path fill-rule="evenodd" fill="#000" d="M4.6 2.7h8.8a2.8 2.8 0 0 1 2.8 2.8v7a2.8 2.8 0 0 1-2.8 2.8H4.6a2.8 2.8 0 0 1-2.8-2.8v-7a2.8 2.8 0 0 1 2.8-2.8Zm1.6 9.9V5.4h1.9l3.2 4.6V5.4h1.7v7.2h-1.9L7.9 8v4.6Z"/>
+</svg>

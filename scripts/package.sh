@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Builds a local .app bundle. Signing is ad-hoc; replace "-" with a Developer ID
+# and notarize for distribution.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+swift build -c release
+BIN=".build/release/notionalia"
+APP="dist/Notionalia.app"
+RES="$APP/Contents/Resources"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$RES"
+cp "$BIN" "$APP/Contents/MacOS/notionalia"
+
+BUNDLE=".build/release/notionalia_SidecarApp.bundle"
+[ -d "$BUNDLE" ] || BUNDLE=$(ls -d .build/release/*_SidecarApp.bundle 2>/dev/null | head -1)
+if [ -n "${BUNDLE:-}" ]; then
+  cp -R "$BUNDLE" "$RES/"
+  # SwiftPM's Bundle.module accessor looks next to Bundle.main.bundleURL too.
+  cp -R "$BUNDLE" "$APP/"
+fi
+
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>notionalia</string>
+  <key>CFBundleIdentifier</key><string>app.notionalia</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Notionalia</string>
+  <key>CFBundleDisplayName</key><string>Notionalia</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Di Chen. MIT licensed.</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+ICON=/tmp/AppIcon-1024.png
+swift scripts/make-icon.swift "$ICON" >/dev/null
+ICONSET=/tmp/AppIcon.iconset
+rm -rf "$ICONSET" && mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$ICON" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" "$ICON" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
+
+codesign --force --deep --sign - "$APP" >/dev/null
+
+echo "Built: $APP"
+echo "Run:   open \"$APP\""
+echo "Check: \"$APP/Contents/MacOS/notionalia\" --self-check"

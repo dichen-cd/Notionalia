@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en" data-appearance="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="vendor/katex.min.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="root">
+  <div id="transcript" role="log" aria-live="polite">
+    <div id="empty" class="empty">
+      <div class="empty-title" id="empty-title">Ask about this page</div>
+      <div class="empty-subtitle" id="empty-subtitle">Select text in Notion, then press ⌥Space</div>
+    </div>
+    <div id="messages"></div>
+  </div>
+  <button id="jump" class="jump" type="button" hidden>Jump to latest</button>
+  <div id="usage" class="usage" hidden></div>
+</div>
+<script src="vendor/markdown-it.min.js"></script>
+<script src="vendor/highlight.min.js"></script>
+<script src="vendor/katex.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

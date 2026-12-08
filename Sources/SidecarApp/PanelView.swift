@@ -1,0 +1,1746 @@
+import AppKit
+import SidecarCore
+
+/// Header that drags the panel when the empty area is dragged. Buttons are
+/// subviews, so their clicks never reach this handler.
+final class HeaderView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+/// Multi-line composer: Return sends, Shift/Option+Return inserts a newline,
+/// and the parent grows the container with the text height.
+final class GrowingTextView: NSTextView {
+    var onSend: (() -> Void)?
+
+    /// Insert `@Title ` at the caret, tinting the mention like Notion does.
+    func insertMention(_ title: String) {
+        guard let storage = textStorage else { return }
+        let range = selectedRange()
+        let text = "@\(title) "
+        let font = self.font ?? .systemFont(ofSize: 14)
+        let base: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: DesignTokens.textPrimary,
+        ]
+        let attributed = NSMutableAttributedString(string: text, attributes: base)
+        let mentionRange = NSRange(location: 0, length: ("@\(title)" as NSString).length)
+        attributed.addAttributes([
+            .foregroundColor: DesignTokens.accent,
+            .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+        ], range: mentionRange)
+        storage.replaceCharacters(in: range, with: attributed)
+        let end = range.location + (text as NSString).length
+        setSelectedRange(NSRange(location: end, length: 0))
+        typingAttributes = base
+        didChangeText()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if hasMarkedText() {
+                super.keyDown(with: event)
+                return
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.contains(.shift) || flags.contains(.option) {
+                insertNewline(nil)
+                return
+            }
+            onSend?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+/// A removable page reference in the composer.
+final class AttachmentChip: NSView {
+    let id: String
+    var onRemove: ((String) -> Void)?
+
+    init(id: String, title: String) {
+        self.id = id
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = DesignTokens.surface.cgColor
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 1
+        layer?.borderColor = DesignTokens.border.cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = DesignTokens.textSecondary
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        let close = NSButton(title: "", target: self, action: #selector(removeTapped))
+        close.bezelStyle = .inline
+        close.isBordered = false
+        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 7, weight: .semibold))
+        close.contentTintColor = DesignTokens.textTertiary
+        close.toolTip = L10n.t("attachments.remove")
+        close.translatesAutoresizingMaskIntoConstraints = false
+
+        [label, close].forEach(addSubview)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: 170),
+            close.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 4),
+            close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            close.centerYAnchor.constraint(equalTo: centerYAnchor),
+            close.widthAnchor.constraint(equalToConstant: 12),
+            close.heightAnchor.constraint(equalToConstant: 12),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func removeTapped() { onRemove?(id) }
+}
+
+/// Six-point grab strip on the left edge. Dragging changes the width while the
+/// right edge stays anchored to the Notion window.
+final class ResizeHandleView: NSView {
+    var minWidth: CGFloat = 360
+    var maxWidth: CGFloat = 720
+    var onResize: ((CGFloat) -> Void)?
+
+    private var startMouse: NSPoint = .zero
+    private var startFrame: NSRect = .zero
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        startMouse = NSEvent.mouseLocation
+        startFrame = window?.frame ?? .zero
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, startFrame.width > 0 else { return }
+        let dx = NSEvent.mouseLocation.x - startMouse.x
+        let width = min(max(startFrame.width - dx, minWidth), maxWidth)
+        onResize?(width)
+        let frame = NSRect(x: startFrame.maxX - width,
+                           y: startFrame.minY,
+                           width: width,
+                           height: startFrame.height)
+        window.setFrame(frame, display: true)
+    }
+}
+
+final class PanelRootView: NSView, NSTextViewDelegate {
+    // Callbacks
+    var onToggleLock: (() -> Void)?
+    var onTogglePin: (() -> Void)?
+    var onNewChat: (() -> Void)?
+    var onCollapse: (() -> Void)?
+    var onClose: (() -> Void)?
+    var onExpand: (() -> Void)?
+    var onHistory: (() -> Void)?
+    var onHistoryPick: ((String) -> Void)?
+    var onHistoryRemove: ((String) -> Void)?
+    var onReinject: (() -> Void)?
+    var onStartNewSession: (() -> Void)?
+    var onContextClick: (() -> Void)?
+    var onPermissionReply: ((String) -> Void)?
+    var onRetry: (() -> Void)?
+    var onClearSelection: (() -> Void)?
+    var onOpenAccessibility: (() -> Void)?
+    var onSend: ((String) -> Void)?
+    var onStop: (() -> Void)?
+    var onAgentChange: ((String) -> Void)?
+    var onModelChange: ((ModelRef?) -> Void)?
+
+    // Header
+    private let lockButton = NSButton()
+    private let agentMenu = FlatMenuButton(identifier: "sidecar.agent")
+    private let modelMenu = FlatMenuButton(identifier: "sidecar.model")
+    private var modelsByKey: [String: ModelInfo] = [:]
+    private var defaultModelTitle = ""
+    private(set) var selectedModel: ModelRef?
+    private let pinButton = NSButton()
+    private let historyButton = NSButton()
+    private let newButton = NSButton()
+    private let collapseButton = NSButton()
+    private let closeButton = NSButton()
+
+    // Context
+    private let pageDot = NSView()
+    private let pageIcon = NSImageView()
+    private let pageLabel = NSTextField(labelWithString: "")
+    private let contextChip = NSButton()
+    private let selectionRow = NSView()
+    private let selectionLabel = NSTextField(labelWithString: "")
+    private let clearSelectionButton = NSButton()
+
+    // Transcript (local web view: markdown + highlight.js + KaTeX)
+    private let transcriptWeb = TranscriptWebView()
+    private var streaming = false
+
+    // Input
+    private let toolBar = NSView()
+    private let toolLabel = NSTextField(labelWithString: "")
+    private let toolSpinner = NSProgressIndicator()
+    private var toolHeight: NSLayoutConstraint!
+    private let attachmentBar = NSView()
+    private let attachmentStack = NSStackView()
+    private let attachmentTokens = NSTextField(labelWithString: "")
+    private var attachmentHeight: NSLayoutConstraint!
+    private var pagePicker: NSPopover?
+    private var previousInputText = ""
+    var onMention: (() -> Void)?
+    var onAttachmentRemove: ((String) -> Void)?
+
+    private let permissionBar = NSView()
+    private let permissionTitle = NSTextField(labelWithString: "")
+    private let permissionTool = NSTextField(labelWithString: "")
+    private var permissionHeight: NSLayoutConstraint!
+    private let inputTextView = GrowingTextView()
+    private let inputScroll = NSScrollView()
+    private let inputPlaceholder = NSTextField(labelWithString: L10n.t("input.placeholder"))
+    private var inputTextHeight: NSLayoutConstraint!
+    private let sendButton = NSButton()
+
+    // Footer
+    private let footerButton = NSButton()
+    private var footerPageID: String?
+    private var footerBlockID: String?
+
+    // Trust banner
+    private let trustBar = NSView()
+    private let trustLabel = NSTextField(labelWithString: "")
+    private let trustButton = NSButton()
+
+    // Capsule
+    private let capsuleButton = NSButton()
+    private var pageTitleText: String?
+    private enum CapsuleActivity { case idle, thinking, streaming }
+    private var capsuleActivity: CapsuleActivity = .idle
+
+    private let resizeHandle = ResizeHandleView()
+    private var contextHeight: NSLayoutConstraint!
+    private var selectionHeight: NSLayoutConstraint!
+    private var trustHeight: NSLayoutConstraint!
+    private var expandedViews: [NSView] = []
+
+    private var header: NSView!
+    private var headerLine: NSView!
+    private var contextBar: NSView!
+    private var transcriptView: NSView!
+    private var transcriptSeparator: NSView!
+    private var inputBar: NSView!
+
+    init(config: SidecarConfig) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = DesignTokens.cornerRadius
+        layer?.masksToBounds = true
+        layer?.backgroundColor = DesignTokens.background.cgColor
+
+        buildHeader()
+        buildContextBar()
+        buildTranscript()
+        buildInput()
+        buildAttachmentBar()
+        buildToolBar()
+        buildPermissionBar()
+        buildFooter()
+        buildTrustBar()
+        buildCapsule()
+        buildResizeHandle()
+        layoutChrome()
+
+        setReadOnly(true)
+        setPinned(config.panel.pinned)
+        setAgent(config.agent.default)
+        setPage(title: nil, inContext: false)
+        setFooter(pageID: nil, blockID: nil)
+        setSelection(nil)
+        showTrustBanner(false)
+        setCollapsed(false)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    // MARK: - Construction helpers
+
+    private func configureIconButton(_ button: NSButton, symbol: String,
+                                     tooltip: String, identifier: String,
+                                     action: Selector) {
+        button.bezelStyle = .inline
+        button.isBordered = false
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.imagePosition = .imageOnly
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.setAccessibilityIdentifier(identifier)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 22),
+            button.heightAnchor.constraint(equalToConstant: 22),
+        ])
+    }
+
+    // MARK: - Header
+
+    private func buildHeader() {
+        configureIconButton(lockButton, symbol: "lock.fill",
+                            tooltip: L10n.t("header.readonly.tooltip"),
+                            identifier: "sidecar.lock", action: #selector(lockTapped))
+        configureIconButton(pinButton, symbol: "pin",
+                            tooltip: L10n.t("header.pin.off"),
+                            identifier: "sidecar.pin", action: #selector(pinTapped))
+        configureIconButton(historyButton, symbol: "clock.arrow.circlepath",
+                            tooltip: L10n.t("header.history.tooltip"),
+                            identifier: "sidecar.history", action: #selector(historyTapped))
+        configureIconButton(collapseButton, symbol: "minus",
+                            tooltip: L10n.t("header.collapse.tooltip"),
+                            identifier: "sidecar.collapse", action: #selector(collapseTapped))
+        configureIconButton(closeButton, symbol: "xmark",
+                            tooltip: L10n.t("header.close.tooltip"),
+                            identifier: "sidecar.close", action: #selector(closeTapped))
+
+        agentMenu.setItems(["plan", "build"])
+        agentMenu.toolTip = L10n.t("header.agent.tooltip")
+        agentMenu.translatesAutoresizingMaskIntoConstraints = false
+        agentMenu.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+        agentMenu.onSelect = { [weak self] _ in self?.onAgentChange?(self?.selectedAgent ?? "plan") }
+
+        modelMenu.setItems([L10n.t("model.default")])
+        modelMenu.toolTip = L10n.t("header.model.tooltip")
+        modelMenu.usesSearchPicker = true
+        modelMenu.onPickKey = { [weak self] key in
+            guard let self else { return }
+            let chosen = key.isEmpty ? nil : self.modelsByKey[key]?.ref
+            self.selectedModel = chosen
+            self.onModelChange?(chosen)
+        }
+        modelMenu.translatesAutoresizingMaskIntoConstraints = false
+
+        newButton.title = L10n.t("header.new")
+        newButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
+        newButton.imagePosition = .imageLeading
+        newButton.bezelStyle = .inline
+        newButton.isBordered = false
+        newButton.font = .systemFont(ofSize: 12)
+        newButton.contentTintColor = .secondaryLabelColor
+        newButton.toolTip = L10n.t("header.new.tooltip")
+        newButton.target = self
+        newButton.action = #selector(newTapped)
+        newButton.setAccessibilityIdentifier("sidecar.new")
+        newButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let stack = NSStackView(views: [lockButton, agentMenu, modelMenu, spacer,
+                                        pinButton, historyButton, newButton, collapseButton, closeButton])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.distribution = .fill
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerView = HeaderView()
+        headerView.translatesAutoresizingMaskIntoConstraints = false
+        headerView.setAccessibilityIdentifier("sidecar.header")
+        headerView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
+            stack.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            headerView.heightAnchor.constraint(equalToConstant: 44),
+        ])
+        addSubview(headerView)
+
+        let line = NSView()
+        line.wantsLayer = true
+        line.layer?.backgroundColor = DesignTokens.border.cgColor
+        line.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(line)
+
+        expandedViews.append(contentsOf: [headerView, line])
+        header = headerView
+        headerLine = line
+    }
+
+    // MARK: - Context bar
+
+    private func buildContextBar() {
+        pageDot.wantsLayer = true
+        pageDot.layer?.cornerRadius = 4
+        pageDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+        pageDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            pageDot.widthAnchor.constraint(equalToConstant: 8),
+            pageDot.heightAnchor.constraint(equalToConstant: 8),
+        ])
+
+        pageIcon.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
+        pageIcon.contentTintColor = .tertiaryLabelColor
+        pageIcon.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            pageIcon.widthAnchor.constraint(equalToConstant: 12),
+            pageIcon.heightAnchor.constraint(equalToConstant: 12),
+        ])
+
+        pageLabel.stringValue = L10n.t("context.no_page")
+        pageLabel.font = .systemFont(ofSize: 12.5)
+        pageLabel.textColor = .tertiaryLabelColor
+        pageLabel.lineBreakMode = .byTruncatingTail
+        pageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pageLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        contextChip.bezelStyle = .inline
+        contextChip.isBordered = false
+        contextChip.alignment = .right
+        contextChip.target = self
+        contextChip.action = #selector(contextChipTapped)
+        contextChip.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        contextChip.translatesAutoresizingMaskIntoConstraints = false
+        contextChip.setAccessibilityIdentifier("sidecar.context")
+        setChipTitle(L10n.t("context.not_in_context"), color: DesignTokens.textTertiary)
+
+        let bar = NSView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        [pageDot, pageIcon, pageLabel, contextChip].forEach(bar.addSubview)
+        NSLayoutConstraint.activate([
+            bar.heightAnchor.constraint(equalToConstant: 30),
+            pageDot.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
+            pageDot.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            pageIcon.leadingAnchor.constraint(equalTo: pageDot.trailingAnchor, constant: 6),
+            pageIcon.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            pageLabel.leadingAnchor.constraint(equalTo: pageIcon.trailingAnchor, constant: 5),
+            pageLabel.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            contextChip.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -12),
+            contextChip.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            pageLabel.trailingAnchor.constraint(lessThanOrEqualTo: contextChip.leadingAnchor, constant: -8),
+        ])
+        addSubview(bar)
+        expandedViews.append(bar)
+        contextBar = bar
+        contextHeight = bar.heightAnchor.constraint(equalToConstant: 30)
+        contextHeight.isActive = true
+
+        // Selection row
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: nil)
+        icon.contentTintColor = .tertiaryLabelColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        selectionLabel.font = .systemFont(ofSize: 12)
+        selectionLabel.textColor = .secondaryLabelColor
+        selectionLabel.lineBreakMode = .byTruncatingTail
+        selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        selectionLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        clearSelectionButton.bezelStyle = .inline
+        clearSelectionButton.isBordered = false
+        clearSelectionButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
+        clearSelectionButton.imagePosition = .imageOnly
+        clearSelectionButton.contentTintColor = .tertiaryLabelColor
+        clearSelectionButton.toolTip = L10n.t("context.clear_selection")
+        clearSelectionButton.target = self
+        clearSelectionButton.action = #selector(clearSelectionTapped)
+        clearSelectionButton.translatesAutoresizingMaskIntoConstraints = false
+        clearSelectionButton.setAccessibilityIdentifier("sidecar.selection.clear")
+
+        [icon, selectionLabel, clearSelectionButton].forEach(selectionRow.addSubview)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 11),
+            icon.heightAnchor.constraint(equalToConstant: 11),
+            icon.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 12),
+            icon.centerYAnchor.constraint(equalTo: selectionRow.centerYAnchor),
+            selectionLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
+            selectionLabel.centerYAnchor.constraint(equalTo: selectionRow.centerYAnchor),
+            selectionLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearSelectionButton.leadingAnchor, constant: -4),
+            clearSelectionButton.trailingAnchor.constraint(equalTo: selectionRow.trailingAnchor, constant: -10),
+            clearSelectionButton.centerYAnchor.constraint(equalTo: selectionRow.centerYAnchor),
+            clearSelectionButton.widthAnchor.constraint(equalToConstant: 16),
+            clearSelectionButton.heightAnchor.constraint(equalToConstant: 16),
+        ])
+        selectionRow.translatesAutoresizingMaskIntoConstraints = false
+        selectionRow.setAccessibilityIdentifier("sidecar.selection")
+        addSubview(selectionRow)
+        selectionHeight = selectionRow.heightAnchor.constraint(equalToConstant: 0)
+        selectionHeight.isActive = true
+        selectionRow.isHidden = true
+    }
+
+    // MARK: - Transcript
+
+    private func buildTranscript() {
+        transcriptWeb.translatesAutoresizingMaskIntoConstraints = false
+        transcriptWeb.configure(emptyTitle: L10n.t("empty.title"),
+                                emptySubtitle: L10n.t("empty.subtitle"),
+                                copy: L10n.t("transcript.copy"),
+                                copied: L10n.t("transcript.copied"),
+                                thinking: L10n.t("transcript.thinking"))
+        transcriptWeb.onOpenURL = { url in
+            NSWorkspace.shared.open(url)
+        }
+        transcriptWeb.onCopy = { text in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        transcriptWeb.onRetry = { [weak self] in self?.onRetry?() }
+
+        let transcript = NSView()
+        transcript.translatesAutoresizingMaskIntoConstraints = false
+        transcript.addSubview(transcriptWeb)
+        NSLayoutConstraint.activate([
+            transcriptWeb.leadingAnchor.constraint(equalTo: transcript.leadingAnchor),
+            transcriptWeb.trailingAnchor.constraint(equalTo: transcript.trailingAnchor),
+            transcriptWeb.topAnchor.constraint(equalTo: transcript.topAnchor),
+            transcriptWeb.bottomAnchor.constraint(equalTo: transcript.bottomAnchor),
+        ])
+        addSubview(transcript)
+        expandedViews.append(transcript)
+        transcriptView = transcript
+
+        let separator = NSView()
+        separator.wantsLayer = true
+        separator.layer?.backgroundColor = DesignTokens.border.cgColor
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(separator)
+        expandedViews.append(separator)
+        NSLayoutConstraint.activate([
+            separator.heightAnchor.constraint(equalToConstant: 1),
+        ])
+        transcriptSeparator = separator
+    }
+
+    // MARK: - Input
+
+    private func buildInput() {
+        let fieldContainer = NSView()
+        fieldContainer.wantsLayer = true
+        fieldContainer.layer?.cornerRadius = 8
+        fieldContainer.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.55).cgColor
+        fieldContainer.layer?.borderWidth = 0.5
+        fieldContainer.layer?.borderColor = DesignTokens.border.cgColor
+        fieldContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        inputTextView.isRichText = false
+        inputTextView.drawsBackground = false
+        inputTextView.font = .systemFont(ofSize: 14)
+        inputTextView.textColor = DesignTokens.textPrimary
+        inputTextView.insertionPointColor = DesignTokens.accent
+        inputTextView.textContainerInset = .zero
+        inputTextView.textContainer?.lineFragmentPadding = 0
+        inputTextView.textContainer?.widthTracksTextView = true
+        inputTextView.isVerticallyResizable = true
+        inputTextView.isHorizontallyResizable = false
+        inputTextView.minSize = NSSize(width: 0, height: 0)
+        inputTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                       height: CGFloat.greatestFiniteMagnitude)
+        inputTextView.autoresizingMask = [.width]
+        inputTextView.isAutomaticQuoteSubstitutionEnabled = false
+        inputTextView.isAutomaticDashSubstitutionEnabled = false
+        inputTextView.isAutomaticTextReplacementEnabled = false
+        inputTextView.delegate = self
+        inputTextView.onSend = { [weak self] in self?.sendTapped() }
+        inputTextView.setAccessibilityIdentifier("sidecar.input")
+
+        inputScroll.drawsBackground = false
+        inputScroll.hasHorizontalScroller = false
+        inputScroll.autohidesScrollers = true
+        inputTextView.frame = NSRect(x: 0, y: 0, width: 300, height: 20)
+        inputScroll.documentView = inputTextView
+        inputScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        inputPlaceholder.font = .systemFont(ofSize: 14)
+        inputPlaceholder.textColor = DesignTokens.textTertiary
+        inputPlaceholder.lineBreakMode = .byTruncatingTail
+        inputPlaceholder.isEnabled = false
+        inputPlaceholder.translatesAutoresizingMaskIntoConstraints = false
+
+        sendButton.bezelStyle = .inline
+        sendButton.isBordered = false
+        sendButton.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: nil)
+        sendButton.imagePosition = .imageOnly
+        sendButton.contentTintColor = .controlAccentColor
+        sendButton.toolTip = L10n.t("input.send.tooltip")
+        sendButton.target = self
+        sendButton.action = #selector(sendTapped)
+        sendButton.translatesAutoresizingMaskIntoConstraints = false
+        sendButton.setAccessibilityIdentifier("sidecar.send")
+
+        [inputPlaceholder, inputScroll, sendButton].forEach(fieldContainer.addSubview)
+        NSLayoutConstraint.activate([
+            inputScroll.leadingAnchor.constraint(equalTo: fieldContainer.leadingAnchor, constant: 9),
+            inputScroll.topAnchor.constraint(equalTo: fieldContainer.topAnchor, constant: 7),
+            inputScroll.bottomAnchor.constraint(equalTo: fieldContainer.bottomAnchor, constant: -7),
+            inputScroll.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
+            inputPlaceholder.leadingAnchor.constraint(equalTo: inputScroll.leadingAnchor),
+            inputPlaceholder.topAnchor.constraint(equalTo: inputScroll.topAnchor, constant: 1),
+            inputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: inputScroll.trailingAnchor),
+            sendButton.trailingAnchor.constraint(equalTo: fieldContainer.trailingAnchor, constant: -6),
+            sendButton.bottomAnchor.constraint(equalTo: fieldContainer.bottomAnchor, constant: -7),
+            sendButton.widthAnchor.constraint(equalToConstant: 20),
+            sendButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+        inputTextHeight = inputScroll.heightAnchor.constraint(equalToConstant: 20)
+        inputTextHeight.isActive = true
+
+        let bar = NSView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(fieldContainer)
+        NSLayoutConstraint.activate([
+            fieldContainer.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 10),
+            fieldContainer.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
+            fieldContainer.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
+            fieldContainer.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+        ])
+        addSubview(bar)
+        expandedViews.append(bar)
+        inputBar = bar
+    }
+
+    override func layout() {
+        super.layout()
+        updateInputHeight()
+    }
+
+    private func updateInputHeight() {
+        guard let container = inputTextView.textContainer,
+              let layout = inputTextView.layoutManager else { return }
+        let width = max(20, inputScroll.contentSize.width)
+        if abs(container.containerSize.width - width) > 0.5 {
+            container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        }
+        layout.ensureLayout(for: container)
+        let used = layout.usedRect(for: container).height
+        let line = inputTextView.font?.boundingRectForFont.height ?? 17
+        let target = min(max(used + 4, line), 132)
+        guard abs(inputTextHeight.constant - target) > 0.5 else { return }
+        inputTextHeight.constant = target
+        inputScroll.hasVerticalScroller = used + 4 > 132
+    }
+
+    private func updateInputAppearance() {
+        inputPlaceholder.isHidden = !inputTextView.string.isEmpty
+        updateInputHeight()
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard notification.object as? NSTextView === inputTextView else { return }
+        let new = inputTextView.string
+        if let location = mentionInsertion(from: previousInputText, to: new) {
+            inputTextView.string = previousInputText
+            inputTextView.setSelectedRange(NSRange(location: location, length: 0))
+            updateInputAppearance()
+            onMention?()
+        }
+        previousInputText = inputTextView.string
+        updateInputAppearance()
+    }
+
+    /// The index (UTF-16) of an `@` inserted after whitespace, or nil.
+    private func mentionInsertion(from old: String, to new: String) -> Int? {
+        guard new.count == old.count + 1 else { return nil }
+        var i = new.startIndex
+        var j = old.startIndex
+        while i < new.endIndex, j < old.endIndex, new[i] == old[j] {
+            i = new.index(after: i)
+            j = old.index(after: j)
+        }
+        guard i < new.endIndex, new[i] == "@" else { return nil }
+        if i > new.startIndex {
+            let previous = new[new.index(before: i)]
+            guard previous.isWhitespace || previous == "\n" else { return nil }
+        }
+        return new[..<i].utf16.count
+    }
+
+    // MARK: - Attachments
+
+    private func buildAttachmentBar() {
+        attachmentBar.isHidden = true
+        attachmentBar.translatesAutoresizingMaskIntoConstraints = false
+
+        attachmentStack.orientation = .horizontal
+        attachmentStack.alignment = .centerY
+        attachmentStack.spacing = 6
+        attachmentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        attachmentTokens.font = .systemFont(ofSize: 10.5)
+        attachmentTokens.textColor = DesignTokens.textTertiary
+        attachmentTokens.alignment = .right
+        attachmentTokens.setContentHuggingPriority(.required, for: .horizontal)
+        attachmentTokens.setContentCompressionResistancePriority(.required, for: .horizontal)
+        attachmentTokens.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasHorizontalScroller = false
+        scroll.hasVerticalScroller = false
+        scroll.documentView = attachmentStack
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        [scroll, attachmentTokens].forEach(attachmentBar.addSubview)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: attachmentBar.leadingAnchor, constant: 12),
+            scroll.topAnchor.constraint(equalTo: attachmentBar.topAnchor, constant: 2),
+            scroll.bottomAnchor.constraint(equalTo: attachmentBar.bottomAnchor, constant: -2),
+            scroll.trailingAnchor.constraint(equalTo: attachmentTokens.leadingAnchor, constant: -8),
+            attachmentStack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            attachmentStack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            attachmentStack.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor),
+            attachmentStack.trailingAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.trailingAnchor),
+            attachmentTokens.trailingAnchor.constraint(equalTo: attachmentBar.trailingAnchor, constant: -14),
+            attachmentTokens.centerYAnchor.constraint(equalTo: attachmentBar.centerYAnchor),
+        ])
+        addSubview(attachmentBar)
+        expandedViews.append(attachmentBar)
+        attachmentHeight = attachmentBar.heightAnchor.constraint(equalToConstant: 0)
+        attachmentHeight.isActive = true
+    }
+
+    func insertMention(_ title: String) {
+        inputTextView.insertMention(title)
+        previousInputText = inputTextView.string
+        updateInputAppearance()
+        window?.makeFirstResponder(inputTextView)
+    }
+
+    func addAttachment(id: String, title: String) {
+        guard !attachmentStack.arrangedSubviews.contains(where: {
+            ($0 as? AttachmentChip)?.id == id
+        }) else { return }
+        let chip = AttachmentChip(id: id, title: title)
+        chip.onRemove = { [weak self] id in self?.onAttachmentRemove?(id) }
+        attachmentStack.addArrangedSubview(chip)
+        attachmentHeight.constant = 30
+        attachmentBar.isHidden = false
+    }
+
+    func removeAttachment(id: String) {
+        guard let chip = attachmentStack.arrangedSubviews.first(where: {
+            ($0 as? AttachmentChip)?.id == id
+        }) else { return }
+        attachmentStack.removeArrangedSubview(chip)
+        chip.removeFromSuperview()
+        if attachmentStack.arrangedSubviews.isEmpty {
+            attachmentHeight.constant = 0
+            attachmentBar.isHidden = true
+        }
+    }
+
+    func clearAttachments() {
+        for view in attachmentStack.arrangedSubviews {
+            attachmentStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        attachmentHeight.constant = 0
+        attachmentBar.isHidden = true
+        attachmentTokens.stringValue = ""
+    }
+
+    func setAttachmentTokens(_ text: String) {
+        attachmentTokens.stringValue = text
+    }
+
+    func showPagePicker(onQuery: @escaping (String) -> [PagePickerViewController.Page],
+                        onPick: @escaping (PagePickerViewController.Page) -> Void) {
+        pagePicker?.performClose(nil)
+        let controller = PagePickerViewController()
+        controller.onQuery = onQuery
+        controller.onPick = { [weak self] page in
+            self?.pagePicker?.performClose(nil)
+            self?.pagePicker = nil
+            onPick(page)
+        }
+        controller.onCancel = { [weak self] in
+            self?.pagePicker?.performClose(nil)
+            self?.pagePicker = nil
+        }
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: inputTextView.bounds, of: inputTextView,
+                     preferredEdge: .maxY)
+        pagePicker = popover
+    }
+
+
+    // MARK: - Tool activity
+
+    private func buildToolBar() {
+        toolBar.wantsLayer = true
+        toolBar.layer?.backgroundColor = DesignTokens.surface.cgColor
+        toolBar.isHidden = true
+        toolBar.translatesAutoresizingMaskIntoConstraints = false
+
+        toolSpinner.style = .spinning
+        toolSpinner.controlSize = .small
+        toolSpinner.isDisplayedWhenStopped = false
+        toolSpinner.translatesAutoresizingMaskIntoConstraints = false
+
+        toolLabel.font = .systemFont(ofSize: 11.5)
+        toolLabel.textColor = DesignTokens.textSecondary
+        toolLabel.lineBreakMode = .byTruncatingTail
+        toolLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        [toolSpinner, toolLabel].forEach(toolBar.addSubview)
+        NSLayoutConstraint.activate([
+            toolSpinner.leadingAnchor.constraint(equalTo: toolBar.leadingAnchor, constant: 14),
+            toolSpinner.centerYAnchor.constraint(equalTo: toolBar.centerYAnchor),
+            toolSpinner.widthAnchor.constraint(equalToConstant: 12),
+            toolSpinner.heightAnchor.constraint(equalToConstant: 12),
+            toolLabel.leadingAnchor.constraint(equalTo: toolSpinner.trailingAnchor, constant: 7),
+            toolLabel.trailingAnchor.constraint(lessThanOrEqualTo: toolBar.trailingAnchor, constant: -14),
+            toolLabel.centerYAnchor.constraint(equalTo: toolBar.centerYAnchor),
+        ])
+        addSubview(toolBar)
+        expandedViews.append(toolBar)
+        toolHeight = toolBar.heightAnchor.constraint(equalToConstant: 0)
+        toolHeight.isActive = true
+    }
+
+    func showTool(_ name: String?) {
+        let display = name.map { value -> String in
+            value.hasPrefix("notion_notion-")
+                ? String(value.dropFirst("notion_".count))
+                : value
+        }
+        toolLabel.stringValue = display.map { L10n.t("tool.using", $0) } ?? L10n.t("tool.running")
+        toolHeight.constant = 22
+        toolBar.isHidden = false
+        toolSpinner.startAnimation(nil)
+    }
+
+    func hideTool() {
+        toolSpinner.stopAnimation(nil)
+        toolHeight.constant = 0
+        toolBar.isHidden = true
+    }
+
+    // MARK: - Permission
+
+    private func buildPermissionBar() {
+        permissionBar.wantsLayer = true
+        permissionBar.layer?.backgroundColor = DesignTokens.surface.cgColor
+        permissionBar.isHidden = true
+        permissionBar.translatesAutoresizingMaskIntoConstraints = false
+
+        let topLine = NSView()
+        topLine.wantsLayer = true
+        topLine.layer?.backgroundColor = DesignTokens.border.cgColor
+        topLine.translatesAutoresizingMaskIntoConstraints = false
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+        icon.contentTintColor = DesignTokens.accent
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        permissionTitle.stringValue = L10n.t("permission.title")
+        permissionTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        permissionTitle.textColor = DesignTokens.textPrimary
+        permissionTitle.lineBreakMode = .byTruncatingTail
+
+        permissionTool.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        permissionTool.textColor = DesignTokens.textSecondary
+        permissionTool.lineBreakMode = .byTruncatingTail
+
+        let labels = NSStackView(views: [permissionTitle, permissionTool])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 1
+        labels.translatesAutoresizingMaskIntoConstraints = false
+
+        let allow = NSButton(title: L10n.t("permission.allow"), target: self,
+                             action: #selector(permissionAllowTapped))
+        let always = NSButton(title: L10n.t("permission.always"), target: self,
+                              action: #selector(permissionAlwaysTapped))
+        let deny = NSButton(title: L10n.t("permission.deny"), target: self,
+                            action: #selector(permissionDenyTapped))
+        for button in [allow, always, deny] {
+            button.bezelStyle = .inline
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.translatesAutoresizingMaskIntoConstraints = false
+        }
+        allow.contentTintColor = DesignTokens.accent
+        always.contentTintColor = DesignTokens.textSecondary
+        deny.contentTintColor = DesignTokens.danger
+        allow.setAccessibilityIdentifier("sidecar.permission.allow")
+        always.setAccessibilityIdentifier("sidecar.permission.always")
+        deny.setAccessibilityIdentifier("sidecar.permission.deny")
+
+        let buttons = NSStackView(views: [allow, always, deny])
+        buttons.orientation = .horizontal
+        buttons.spacing = 10
+        buttons.alignment = .centerY
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+
+        [topLine, icon, labels, buttons].forEach(permissionBar.addSubview)
+        NSLayoutConstraint.activate([
+            topLine.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor),
+            topLine.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor),
+            topLine.topAnchor.constraint(equalTo: permissionBar.topAnchor),
+            topLine.heightAnchor.constraint(equalToConstant: 1),
+            icon.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 14),
+            icon.centerYAnchor.constraint(equalTo: permissionBar.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+            labels.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            labels.centerYAnchor.constraint(equalTo: permissionBar.centerYAnchor),
+            labels.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -10),
+            buttons.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -14),
+            buttons.centerYAnchor.constraint(equalTo: permissionBar.centerYAnchor),
+        ])
+        addSubview(permissionBar)
+        expandedViews.append(permissionBar)
+        permissionHeight = permissionBar.heightAnchor.constraint(equalToConstant: 0)
+        permissionHeight.isActive = true
+    }
+
+    func showPermission(action: String) {
+        permissionTool.stringValue = L10n.t("permission.tool", action)
+        permissionHeight.constant = 54
+        permissionBar.isHidden = false
+        Log.write("permission: card shown for \(action)")
+    }
+
+    func hidePermission() {
+        permissionHeight.constant = 0
+        permissionBar.isHidden = true
+    }
+
+
+
+
+    @objc private func permissionAllowTapped() { replyPermission("once") }
+    @objc private func permissionAlwaysTapped() { replyPermission("always") }
+    @objc private func permissionDenyTapped() { replyPermission("reject") }
+
+    private func replyPermission(_ decision: String) {
+        hidePermission()
+        onPermissionReply?(decision)
+    }
+
+    // MARK: - Footer
+
+    private func buildFooter() {
+        footerButton.bezelStyle = .inline
+        footerButton.isBordered = false
+        footerButton.alignment = .left
+        footerButton.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        footerButton.contentTintColor = .tertiaryLabelColor
+        footerButton.target = self
+        footerButton.action = #selector(copyFooter)
+        footerButton.toolTip = L10n.t("footer.copy.tooltip")
+        footerButton.translatesAutoresizingMaskIntoConstraints = false
+        footerButton.setAccessibilityIdentifier("sidecar.footer")
+
+        let bar = NSView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(footerButton)
+        NSLayoutConstraint.activate([
+            bar.heightAnchor.constraint(equalToConstant: 26),
+            footerButton.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
+            footerButton.trailingAnchor.constraint(lessThanOrEqualTo: bar.trailingAnchor, constant: -12),
+            footerButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+        ])
+        addSubview(bar)
+        expandedViews.append(bar)
+    }
+
+    // MARK: - Trust banner
+
+    private func buildTrustBar() {
+        trustBar.wantsLayer = true
+        trustBar.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
+        trustBar.translatesAutoresizingMaskIntoConstraints = false
+
+        trustLabel.stringValue = L10n.t("onboarding.accessibility")
+        trustLabel.font = .systemFont(ofSize: 11.5)
+        trustLabel.textColor = .labelColor
+        trustLabel.lineBreakMode = .byWordWrapping
+        trustLabel.maximumNumberOfLines = 2
+        trustLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        trustButton.title = L10n.t("onboarding.open_settings")
+        trustButton.bezelStyle = .inline
+        trustButton.isBordered = false
+        trustButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        trustButton.contentTintColor = .controlAccentColor
+        trustButton.target = self
+        trustButton.action = #selector(openAccessibilityTapped)
+        trustButton.translatesAutoresizingMaskIntoConstraints = false
+
+        [trustLabel, trustButton].forEach(trustBar.addSubview)
+        NSLayoutConstraint.activate([
+            trustLabel.leadingAnchor.constraint(equalTo: trustBar.leadingAnchor, constant: 12),
+            trustLabel.topAnchor.constraint(equalTo: trustBar.topAnchor, constant: 6),
+            trustLabel.trailingAnchor.constraint(lessThanOrEqualTo: trustButton.leadingAnchor, constant: -8),
+            trustButton.trailingAnchor.constraint(equalTo: trustBar.trailingAnchor, constant: -12),
+            trustButton.centerYAnchor.constraint(equalTo: trustBar.centerYAnchor),
+        ])
+        addSubview(trustBar)
+        trustHeight = trustBar.heightAnchor.constraint(equalToConstant: 0)
+        trustHeight.isActive = true
+        trustBar.isHidden = true
+    }
+
+    // MARK: - Capsule
+
+    private func buildCapsule() {
+        capsuleButton.title = L10n.t("capsule.title")
+        capsuleButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: nil)
+        capsuleButton.imagePosition = .imageLeading
+        capsuleButton.bezelStyle = .inline
+        capsuleButton.isBordered = false
+        capsuleButton.font = .systemFont(ofSize: 12, weight: .medium)
+        capsuleButton.contentTintColor = .labelColor
+        capsuleButton.toolTip = L10n.t("capsule.tooltip")
+        capsuleButton.cell?.lineBreakMode = .byTruncatingTail
+        capsuleButton.alignment = .left
+        capsuleButton.target = self
+        capsuleButton.action = #selector(expandTapped)
+        capsuleButton.translatesAutoresizingMaskIntoConstraints = false
+        capsuleButton.setAccessibilityIdentifier("sidecar.capsule")
+        addSubview(capsuleButton)
+        NSLayoutConstraint.activate([
+            capsuleButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            capsuleButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            capsuleButton.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            capsuleButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+        ])
+        capsuleButton.isHidden = true
+    }
+
+    private func buildResizeHandle() {
+        resizeHandle.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(resizeHandle)
+        NSLayoutConstraint.activate([
+            resizeHandle.leadingAnchor.constraint(equalTo: leadingAnchor),
+            resizeHandle.topAnchor.constraint(equalTo: topAnchor),
+            resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
+            resizeHandle.widthAnchor.constraint(equalToConstant: 6),
+        ])
+    }
+
+    // MARK: - Chrome layout
+
+    private func layoutChrome() {
+        NSLayoutConstraint.activate([
+            header.leadingAnchor.constraint(equalTo: leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor),
+            header.topAnchor.constraint(equalTo: topAnchor),
+
+            headerLine.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerLine.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor),
+            headerLine.heightAnchor.constraint(equalToConstant: 1),
+
+            trustBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            trustBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            trustBar.topAnchor.constraint(equalTo: headerLine.bottomAnchor),
+
+            contextBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contextBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contextBar.topAnchor.constraint(equalTo: trustBar.bottomAnchor),
+
+            selectionRow.leadingAnchor.constraint(equalTo: leadingAnchor),
+            selectionRow.trailingAnchor.constraint(equalTo: trailingAnchor),
+            selectionRow.topAnchor.constraint(equalTo: contextBar.bottomAnchor),
+
+            transcriptSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            transcriptSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            transcriptSeparator.topAnchor.constraint(equalTo: selectionRow.bottomAnchor),
+
+            transcriptView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            transcriptView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            transcriptView.topAnchor.constraint(equalTo: transcriptSeparator.bottomAnchor),
+            transcriptView.bottomAnchor.constraint(equalTo: toolBar.topAnchor),
+
+            toolBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toolBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            toolBar.bottomAnchor.constraint(equalTo: permissionBar.topAnchor),
+
+            permissionBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            permissionBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            permissionBar.bottomAnchor.constraint(equalTo: attachmentBar.topAnchor),
+
+            attachmentBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            attachmentBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            attachmentBar.bottomAnchor.constraint(equalTo: inputBar.topAnchor),
+
+            inputBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            inputBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            inputBar.bottomAnchor.constraint(equalTo: footerButton.superview!.topAnchor),
+
+            footerButton.superview!.leadingAnchor.constraint(equalTo: leadingAnchor),
+            footerButton.superview!.trailingAnchor.constraint(equalTo: trailingAnchor),
+            footerButton.superview!.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    // MARK: - Public state
+
+    func setReadOnly(_ readOnly: Bool) {
+        lockButton.image = NSImage(systemSymbolName: readOnly ? "lock.fill" : "pencil",
+                                   accessibilityDescription: nil)
+        lockButton.toolTip = L10n.t(readOnly ? "header.readonly.tooltip" : "header.write.tooltip")
+        lockButton.contentTintColor = readOnly ? .secondaryLabelColor : .systemOrange
+    }
+
+    func setPinned(_ pinned: Bool) {
+        pinButton.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin",
+                                  accessibilityDescription: nil)
+        pinButton.toolTip = L10n.t(pinned ? "header.pin.on" : "header.pin.off")
+        pinButton.contentTintColor = pinned ? .controlAccentColor : .secondaryLabelColor
+    }
+
+    func setAgent(_ agent: String) {
+        agentMenu.select(title: agent)
+    }
+
+    var selectedAgent: String {
+        agentMenu.selectedTitle ?? "plan"
+    }
+
+    /// Grouped by provider so 600+ models stay navigable. The first item is
+    /// "default", which leaves the choice to the server.
+    func configureModelMenu(models: [ModelInfo], providerNames: [String: String],
+                             selected: ModelRef?, defaultHint: ModelRef?) {
+        var byKey: [String: ModelInfo] = [:]
+        for model in models { byKey[model.key] = model }
+        modelsByKey = byKey
+        let grouped = Dictionary(grouping: models, by: { $0.providerID })
+        let sections = grouped.keys
+            .sorted { (providerNames[$0] ?? $0).localizedCaseInsensitiveCompare(providerNames[$1] ?? $1) == .orderedAscending }
+            .map { provider -> FlatMenuButton.Section in
+                let entries = grouped[provider, default: []]
+                    .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                    .map { FlatMenuButton.Entry(title: $0.name, key: $0.key) }
+                return FlatMenuButton.Section(title: providerNames[provider] ?? provider,
+                                              entries: entries)
+            }
+        let key = selected.flatMap { modelsByKey["\($0.providerID)/\($0.id)"]?.key }
+        selectedModel = key.flatMap { modelsByKey[$0]?.ref }
+        let hintName = defaultHint.flatMap { hint in
+            modelsByKey["\(hint.providerID)/\(hint.id)"]?.name ?? hint.display
+        }
+        defaultModelTitle = hintName.map { L10n.t("model.default_with", $0) } ?? L10n.t("model.default")
+        modelMenu.setSections(sections, selectedKey: key, defaultTitle: defaultModelTitle)
+        // Ignore a stale selection that is not in the current list; the menu
+        // still shows the full grouped list, just on "default".
+        if selected != nil, key == nil {
+            selectedModel = nil
+        }
+    }
+
+    /// Reflects the model the server actually used (e.g. the config default
+    /// before the user picks anything) without collapsing the list.
+    /// Used when restoring a session from history: only selects models that are
+    /// still in the server's list.
+    @discardableResult
+    func applyModel(_ model: ModelRef) -> Bool {
+        let key = "\(model.providerID)/\(model.id)"
+        guard let info = modelsByKey[key] else { return false }
+        selectedModel = info.ref
+        modelMenu.selectKey(key)
+        onModelChange?(info.ref)
+        return true
+    }
+
+    func showActualModel(_ model: ModelRef) {
+        let key = "\(model.providerID)/\(model.id)"
+        let name = modelsByKey[key]?.name ?? model.display
+        if selectedModel == nil {
+            // "default" stays selected; only its explanation changes.
+            defaultModelTitle = L10n.t("model.default_with", name)
+            modelMenu.setDefaultTitle(defaultModelTitle)
+        } else if modelsByKey[key] != nil {
+            selectedModel = model
+            modelMenu.selectKey(key)
+        } else if modelsByKey.isEmpty {
+            modelMenu.setItems([model.display])
+        }
+    }
+
+    func setPageTitle(_ title: String?) {
+        pageTitleText = title
+        updateCapsuleTitle()
+        if let title, !title.isEmpty {
+            pageLabel.stringValue = title
+            pageLabel.textColor = DesignTokens.textSecondary
+        } else {
+            pageLabel.stringValue = L10n.t("context.no_page")
+            pageLabel.textColor = DesignTokens.textTertiary
+        }
+    }
+
+    enum ContextState: String {
+        case willInject, suppressed, inContext, notInContext, compacted
+    }
+
+    private(set) var currentContextState: ContextState = .notInContext
+
+    private var contextPopover: NSPopover?
+    private var historyPopover: NSPopover?
+    private var historyRecords: [PanelSessionRecord] = []
+
+    private func setChipTitle(_ text: String, color: NSColor) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+        contextChip.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: color,
+            .paragraphStyle: paragraph,
+        ])
+    }
+
+    func setContextState(_ state: ContextState) {
+        let key: String
+        let color: NSColor
+        let dot: NSColor
+        let tip: String
+        switch state {
+        case .willInject:
+            key = "context.will_inject"
+            color = DesignTokens.accent
+            dot = DesignTokens.accent
+            tip = L10n.t("context.tip.will_inject")
+        case .suppressed:
+            key = "context.wont_inject"
+            color = DesignTokens.textTertiary
+            dot = DesignTokens.textTertiary
+            tip = L10n.t("context.tip.suppressed")
+        case .inContext:
+            key = "context.in_context"
+            color = DesignTokens.textSecondary
+            dot = DesignTokens.success
+            tip = L10n.t("context.tip.in_context")
+        case .notInContext:
+            key = "context.not_in_context"
+            color = DesignTokens.textTertiary
+            dot = DesignTokens.textTertiary
+            tip = L10n.t("context.tip.not_in_context")
+        case .compacted:
+            key = "context.compacted"
+            color = DesignTokens.textTertiary
+            dot = DesignTokens.textTertiary
+            tip = L10n.t("context.tip.compacted")
+        }
+        currentContextState = state
+        setChipTitle(L10n.t(key), color: color)
+        contextChip.toolTip = tip
+        pageDot.layer?.backgroundColor = dot.cgColor
+    }
+
+    /// Anchored menu of facts + the only two honest actions: send the page
+    /// again, or start a new session (the only way to actually drop it).
+    func showContextMenu(title: String, subtitle: String) {
+        contextPopover?.performClose(nil)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = DesignTokens.textPrimary
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+
+        let subtitleLabel = NSTextField(wrappingLabelWithString: subtitle)
+        subtitleLabel.font = .systemFont(ofSize: 11)
+        subtitleLabel.textColor = DesignTokens.textSecondary
+        subtitleLabel.maximumNumberOfLines = 3
+
+        let reinject = NSButton(title: L10n.t("context.reinject"), target: self,
+                                action: #selector(popoverReinjectTapped))
+        let fresh = NSButton(title: L10n.t("context.new_session"), target: self,
+                             action: #selector(popoverNewSessionTapped))
+        for button in [reinject, fresh] {
+            button.bezelStyle = .inline
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.contentTintColor = DesignTokens.accent
+        }
+
+        let row = NSStackView(views: [reinject, fresh])
+        row.orientation = .horizontal
+        row.spacing = 10
+        row.alignment = .centerY
+
+        let stack = NSStackView(views: [titleLabel, subtitleLabel, row])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.backgroundColor = DesignTokens.background.cgColor
+        container.layer?.cornerRadius = 8
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            container.widthAnchor.constraint(equalToConstant: 280),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+        ])
+
+        let controller = NSViewController()
+        controller.view = container
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: contextChip.bounds, of: contextChip, preferredEdge: .maxY)
+        contextPopover = popover
+    }
+
+    func setPage(title: String?, inContext: Bool) {
+        setPageTitle(title)
+        setContextState(inContext ? .inContext : .notInContext)
+    }
+
+    func setSelection(_ text: String?) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            selectionLabel.stringValue = ""
+            selectionRow.isHidden = true
+            selectionHeight.constant = 0
+        } else {
+            selectionLabel.stringValue = trimmed.replacingOccurrences(of: "\n", with: " ")
+            selectionRow.isHidden = false
+            selectionHeight.constant = 26
+        }
+    }
+
+    func showTrustBanner(_ visible: Bool) {
+        trustBar.isHidden = !visible
+        trustHeight.constant = visible ? 46 : 0
+    }
+
+    func setCollapsed(_ collapsed: Bool) {
+        capsuleButton.isHidden = !collapsed
+        resizeHandle.isHidden = collapsed
+        expandedViews.forEach { $0.isHidden = collapsed }
+        toolBar.isHidden = collapsed || toolHeight.constant == 0
+        permissionBar.isHidden = collapsed || permissionHeight.constant == 0
+        attachmentBar.isHidden = collapsed || attachmentHeight.constant == 0
+        // Rows with dynamic visibility keep their own state when expanded.
+        selectionRow.isHidden = collapsed || selectionLabel.stringValue.isEmpty
+        trustBar.isHidden = collapsed || trustHeight.constant == 0
+        if collapsed {
+            window?.makeFirstResponder(nil)
+        }
+    }
+
+    func focusInput() {
+        window?.makeFirstResponder(inputTextView)
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+    func closeHistory() {
+        guard historyPopover != nil else { return }
+        historyPopover?.performClose(nil)
+        historyPopover = nil
+    }
+
+    func closeContextPopover() {
+        guard contextPopover != nil else { return }
+        contextPopover?.performClose(nil)
+        contextPopover = nil
+        Log.write("popover: closed")
+    }
+
+    func showHistory(_ records: [PanelSessionRecord], currentID: String?) {
+        closeHistory()
+        closeContextPopover()
+        // Group by page title, group order by most recent activity.
+        var order: [String] = []
+        var grouped: [String: [PanelSessionRecord]] = [:]
+        for record in records {
+            if grouped[record.title] == nil { order.append(record.title) }
+            grouped[record.title, default: []].append(record)
+        }
+        let groupedRecords = order.flatMap { grouped[$0] ?? [] }
+        historyRecords = groupedRecords
+
+        let titleLabel = NSTextField(labelWithString: L10n.t("history.title"))
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = DesignTokens.textPrimary
+
+        var rows: [NSView] = [titleLabel]
+        var groupCount = 0
+        if groupedRecords.isEmpty {
+            let empty = NSTextField(labelWithString: L10n.t("history.empty"))
+            empty.font = .systemFont(ofSize: 11)
+            empty.textColor = DesignTokens.textTertiary
+            rows.append(empty)
+        } else {
+            var lastGroupTitle: String?
+            for (index, record) in groupedRecords.enumerated() {
+                if record.title != lastGroupTitle {
+                    let header = NSTextField(labelWithString: record.title)
+                    header.font = .systemFont(ofSize: 10.5, weight: .medium)
+                    header.textColor = DesignTokens.textTertiary
+                    header.lineBreakMode = .byTruncatingTail
+                    header.translatesAutoresizingMaskIntoConstraints = false
+                    header.widthAnchor.constraint(equalToConstant: 272).isActive = true
+                    header.heightAnchor.constraint(equalToConstant: 22).isActive = true
+                    rows.append(header)
+                    lastGroupTitle = record.title
+                    groupCount += 1
+                }
+                let isCurrent = record.id == currentID
+                let row = NSView()
+                row.translatesAutoresizingMaskIntoConstraints = false
+
+                let label = (record.preview?.isEmpty == false ? record.preview! : L10n.t("history.untitled"))
+                let title = NSTextField(labelWithString: (isCurrent ? "● " : "") + label)
+                title.font = .systemFont(ofSize: 12.5, weight: isCurrent ? .semibold : .regular)
+                title.textColor = isCurrent ? DesignTokens.accent : DesignTokens.textPrimary
+                title.lineBreakMode = .byTruncatingTail
+                title.translatesAutoresizingMaskIntoConstraints = false
+
+                let model = record.modelProvider.flatMap { provider in
+                    record.modelID.flatMap { id in modelsByKey["\(provider)/\(id)"]?.name }
+                }
+                let metaText = [record.agent, model, relativeTime(record.updated)]
+                    .compactMap { $0 }.joined(separator: " · ")
+                let meta = NSTextField(labelWithString: metaText)
+                meta.font = .systemFont(ofSize: 10.5)
+                meta.textColor = DesignTokens.textTertiary
+                meta.lineBreakMode = .byTruncatingTail
+                meta.translatesAutoresizingMaskIntoConstraints = false
+
+                let hit = NSButton(title: "", target: self, action: #selector(historyRowTapped(_:)))
+                hit.tag = index
+                hit.isBordered = false
+                hit.bezelStyle = .inline
+                hit.translatesAutoresizingMaskIntoConstraints = false
+
+                let remove = NSButton(title: "", target: self, action: #selector(historyRemoveTapped(_:)))
+                remove.tag = index
+                remove.isBordered = false
+                remove.bezelStyle = .inline
+                remove.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .medium))
+                remove.contentTintColor = DesignTokens.textTertiary
+                remove.toolTip = L10n.t("history.remove")
+                remove.alphaValue = 0.75
+                remove.translatesAutoresizingMaskIntoConstraints = false
+
+                [title, meta, hit, remove].forEach(row.addSubview)
+                NSLayoutConstraint.activate([
+                    row.widthAnchor.constraint(equalToConstant: 272),
+                    row.heightAnchor.constraint(equalToConstant: 40),
+                    title.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                    title.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -4),
+                    title.topAnchor.constraint(equalTo: row.topAnchor, constant: 2),
+                    meta.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                    meta.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                    meta.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -2),
+                    remove.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                    remove.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                    remove.widthAnchor.constraint(equalToConstant: 14),
+                    remove.heightAnchor.constraint(equalToConstant: 14),
+                    hit.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                    hit.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -2),
+                    hit.topAnchor.constraint(equalTo: row.topAnchor),
+                    hit.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+                ])
+                rows.append(row)
+            }
+        }
+
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.setHuggingPriority(.defaultHigh, for: .vertical)
+
+        let document = NSView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -10),
+        ])
+
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = groupedRecords.count > 9
+        scroll.autohidesScrollers = true
+        scroll.documentView = document
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+        ])
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalToConstant: 300),
+            scroll.heightAnchor.constraint(equalToConstant:
+            min(CGFloat(groupedRecords.count) * 42 + CGFloat(groupCount) * 24 + 56, 460)),
+        ])
+
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.backgroundColor = DesignTokens.background.cgColor
+        container.layer?.cornerRadius = 8
+        container.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: container.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        let controller = NSViewController()
+        controller.view = container
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: historyButton.bounds, of: historyButton, preferredEdge: .maxY)
+        historyPopover = popover
+    }
+
+    func replayMessages(_ messages: [ChatMessage]) {
+        transcriptWeb.replay(messages)
+    }
+
+    func discardAssistantMessage() {
+        transcriptWeb.discardAssistant()
+    }
+
+
+
+
+
+    var isInputFocused: Bool {
+        guard let responder = window?.firstResponder else { return false }
+        return responder === inputTextView
+    }
+
+    /// True while an IME candidate window is composing text. Esc must cancel
+    /// the composition before it can collapse the panel.
+    var hasMarkedText: Bool {
+        inputTextView.hasMarkedText()
+    }
+
+    func appendSystemLine(_ text: String) {
+        transcriptWeb.notice(text)
+    }
+
+    func appendNotice(_ key: String) {
+        appendSystemLine(L10n.t(key))
+    }
+
+    func appendUserMessage(_ text: String) {
+        transcriptWeb.appendUser(text)
+    }
+
+    func clearTranscript() {
+        transcriptWeb.clear()
+        transcriptWeb.setUsage("")
+    }
+
+    // Streaming API used by ChatSession callbacks.
+
+    func beginAssistantMessage() { transcriptWeb.beginAssistant() }
+
+    func beginReasoning() { transcriptWeb.beginReasoning() }
+    func appendReasoning(_ delta: String) { transcriptWeb.appendReasoning(delta) }
+    func endReasoning() { transcriptWeb.endReasoning() }
+
+    func appendToolCard(_ name: String, status: String, ms: Int) {
+        transcriptWeb.appendToolCard(name, status: status, ms: ms)
+    }
+
+    func appendAssistantDelta(_ delta: String) {
+        if capsuleActivity == .thinking {
+            capsuleActivity = .streaming
+            updateCapsuleTitle()
+        }
+        transcriptWeb.appendDelta(delta)
+    }
+
+    func renderAssistantMessage(_ markdown: String, final: Bool) {
+        transcriptWeb.renderAssistant(markdown, final: final)
+    }
+
+    func appendAssistantNotice(_ text: String, error: Bool = false, retry: Bool = false) {
+        transcriptWeb.notice(text, error: error, retry: retry)
+    }
+
+
+    func setUsage(_ text: String) { transcriptWeb.setUsage(text) }
+
+    func setStreaming(_ streaming: Bool) {
+        self.streaming = streaming
+        capsuleActivity = streaming ? .thinking : .idle
+        updateCapsuleTitle()
+        sendButton.image = NSImage(systemSymbolName: streaming ? "stop.circle.fill" : "arrow.up.circle.fill",
+                                   accessibilityDescription: nil)
+        sendButton.toolTip = L10n.t(streaming ? "input.stop.tooltip" : "input.send.tooltip")
+        sendButton.setAccessibilityIdentifier(streaming ? "sidecar.stop" : "sidecar.send")
+        inputTextView.isEditable = !streaming
+        if !streaming {
+            window?.makeFirstResponder(inputTextView)
+            updateInputAppearance()
+        }
+    }
+
+    var isStreaming: Bool { streaming }
+
+    /// Counts the view tree and reports views whose layout is ambiguous. Used
+    /// by `sidecar --self-check` so layout regressions fail CI without a screen.
+    func layoutReport() -> (subviews: Int, ambiguous: [String]) {
+        var stack: [NSView] = [self]
+        var count = 0
+        var ambiguous: [String] = []
+        while let view = stack.popLast() {
+            count += 1
+            let typeName = String(describing: type(of: view))
+            // AppKit/WebKit internals report ambiguous layout by design.
+            if !typeName.hasPrefix("_"), !typeName.hasPrefix("WK"), view.hasAmbiguousLayout {
+                let identifier = view.accessibilityIdentifier()
+                ambiguous.append("\(typeName)[\(identifier.isEmpty ? "-" : identifier)]")
+            }
+            stack.append(contentsOf: view.subviews)
+        }
+        return (count, ambiguous)
+    }
+
+    func setFooter(pageID: String?, blockID: String?) {
+        footerPageID = pageID
+        footerBlockID = blockID
+        refreshFooter()
+    }
+
+    func setFooterPageID(_ pageID: String?) {
+        footerPageID = pageID
+        refreshFooter()
+    }
+
+    private func relativeTime(_ updated: Double) -> String {
+        let seconds = max(0, Date().timeIntervalSince1970 - updated)
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60))m ago" }
+        if seconds < 86_400 { return "\(Int(seconds / 3600))h ago" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter.string(from: Date(timeIntervalSince1970: updated))
+    }
+
+    private func updateCapsuleTitle() {
+        let base = pageTitleText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (base?.isEmpty == false ? base! : L10n.t("capsule.title"))
+        let suffix: String
+        switch capsuleActivity {
+        case .idle: suffix = ""
+        case .thinking: suffix = " · " + L10n.t("capsule.thinking")
+        case .streaming: suffix = " · " + L10n.t("capsule.streaming")
+        }
+        capsuleButton.title = title + suffix
+        capsuleButton.toolTip = suffix.isEmpty ? title : title + suffix
+    }
+
+    private func refreshFooter() {
+        let page = footerPageID.map { String($0.prefix(8)) } ?? L10n.t("footer.none")
+        let block = footerBlockID.map { String($0.prefix(8)) } ?? L10n.t("footer.none")
+        footerButton.title = "\(L10n.t("footer.page")): \(page)   \(L10n.t("footer.block")): \(block)"
+    }
+
+    func setResizeLimits(minWidth: CGFloat, maxWidth: CGFloat) {
+        resizeHandle.minWidth = minWidth
+        resizeHandle.maxWidth = maxWidth
+    }
+
+    var onResize: ((CGFloat) -> Void)? {
+        get { resizeHandle.onResize }
+        set { resizeHandle.onResize = newValue }
+    }
+
+    // MARK: - Actions
+
+    @objc private func lockTapped() { onToggleLock?() }
+    @objc private func pinTapped() { onTogglePin?() }
+    @objc private func newTapped() { onNewChat?() }
+    @objc private func collapseTapped() { onCollapse?() }
+    @objc private func closeTapped() { onClose?() }
+    @objc private func expandTapped() { onExpand?() }
+    @objc private func historyTapped() { onHistory?() }
+
+    @objc private func historyRemoveTapped(_ sender: NSButton) {
+        guard historyRecords.indices.contains(sender.tag) else { return }
+        let id = historyRecords[sender.tag].id
+        closeHistory()
+        onHistoryRemove?(id)
+    }
+
+    @objc private func historyRowTapped(_ sender: NSButton) {
+        guard historyRecords.indices.contains(sender.tag) else { return }
+        let id = historyRecords[sender.tag].id
+        closeHistory()
+        onHistoryPick?(id)
+    }
+    @objc private func contextChipTapped() { onContextClick?() }
+    @objc private func popoverReinjectTapped() {
+        contextPopover?.performClose(nil)
+        onReinject?()
+    }
+    @objc private func popoverNewSessionTapped() {
+        contextPopover?.performClose(nil)
+        onStartNewSession?()
+    }
+    @objc private func clearSelectionTapped() { onClearSelection?() }
+    @objc private func openAccessibilityTapped() { onOpenAccessibility?() }
+
+
+    @objc private func sendTapped() {
+        if streaming {
+            onStop?()
+            return
+        }
+        let text = inputTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        inputTextView.string = ""
+        previousInputText = ""
+        updateInputAppearance()
+        onSend?(text)
+    }
+
+    @objc private func copyFooter() {
+        guard let value = footerPageID ?? footerBlockID else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+}
