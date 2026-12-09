@@ -104,7 +104,7 @@ fi
 if [ -x .build/debug/notionalia ]; then ok "notionalia app binary built"; else bad "notionalia app binary missing"; fi
 
 echo "== scripts =="
-for script in scripts/build.sh scripts/install.sh scripts/package.sh; do
+for script in scripts/build.sh scripts/install.sh scripts/package.sh scripts/demo-shot.sh; do
   if bash -n "$script" 2>/dev/null; then ok "$(basename "$script") parses"; else bad "$(basename "$script") syntax"; fi
 done
 if [ -x scripts/build.sh ] && [ -x scripts/install.sh ]; then

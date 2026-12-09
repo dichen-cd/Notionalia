@@ -214,6 +214,23 @@ final class TranscriptWebView: NSView, WKScriptMessageHandler {
     }
 
 
+    /// `true` once the page has run and queued commands were flushed. Used by
+    /// `--demo-shot` so a headless render waits for real content.
+    var isReady: Bool { ready }
+
+    /// A PNG-ready snapshot of the visible transcript. Web content lives in
+    /// another process, so a view-hierarchy capture would only get the frame.
+    func snapshot(_ completion: @escaping (NSImage?) -> Void) {
+        let configuration = WKSnapshotConfiguration()
+        configuration.rect = webView.bounds
+        webView.takeSnapshot(with: configuration) { image, error in
+            if let error {
+                Log.write("transcript: snapshot failed: \(error.localizedDescription)")
+            }
+            completion(image)
+        }
+    }
+
     /// Headless asset check used by `--self-check`.
     static func assetReport() -> (files: Int, missing: [String]) {
         guard let directory = webDirectory() else { return (0, ["web directory"]) }

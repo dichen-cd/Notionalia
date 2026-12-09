@@ -28,6 +28,7 @@ scripts/
   package.sh        builds dist/Notionalia.app
   build.sh          package + install to /Applications (local development)
   install.sh        download, verify and install/update from GitHub Releases
+  demo-shot.sh      regenerate docs/panel.png with canned content (no Notion reads)
 ```
 
 ## Build
@@ -75,6 +76,9 @@ NOTIONALIA_PARTIAL_TEXT="<a fragment of another sentence>" \
 
 # one-shot health check: guard, OpenCode, MCP, notion.db, Accessibility
 .build/debug/notionalia --doctor
+
+# regenerate the README screenshot (opens a panel for ~2s, no permissions)
+./scripts/demo-shot.sh
 
 # run the app (menu-bar item; no Dock icon)
 .build/debug/notionalia

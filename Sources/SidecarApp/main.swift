@@ -14,6 +14,20 @@ MainActor.assumeIsolated {
         exit(report!.ok ? 0 : 1)
     }
 
+    if let index = CommandLine.arguments.firstIndex(of: "--demo-shot") {
+        // README screenshot with canned content: real views, no Notion reads.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let arguments = CommandLine.arguments
+        let path = index + 1 < arguments.count ? arguments[index + 1] : "docs/panel.png"
+        var finished: Bool?
+        Task { finished = await DemoShot.render(to: URL(fileURLWithPath: path)) }
+        while finished == nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        exit(finished == true ? 0 : 1)
+    }
+
     if CommandLine.arguments.contains("--self-check") {
         // Headless: construct the panel with a throwaway config directory and
         // validate Auto Layout without showing a window or touching TCC.

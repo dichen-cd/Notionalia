@@ -1676,6 +1676,76 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     var isStreaming: Bool { streaming }
 
+    /// `true` when the transcript page is live; `--demo-shot` waits on this.
+    var isTranscriptReady: Bool { transcriptWeb.isReady }
+
+    /// Renders the panel and the WebKit transcript into one image. Used by
+    /// `--demo-shot` for README screenshots: chrome comes from the view tree,
+    /// the transcript from `takeSnapshot` (it is a separate process).
+    func demoSnapshot(_ completion: @escaping (NSImage?) -> Void) {
+        transcriptWeb.snapshot { [weak self] webImage in
+            guard let self else { return completion(nil) }
+            var overlay: NSImageView?
+            if let webImage {
+                let imageView = NSImageView(image: webImage)
+                imageView.imageScaling = .scaleAxesIndependently
+                imageView.frame = self.convert(self.transcriptWeb.bounds, from: self.transcriptWeb)
+                self.addSubview(imageView)
+                overlay = imageView
+            }
+            self.layoutSubtreeIfNeeded()
+            guard let rep = self.bitmapImageRepForCachingDisplay(in: self.bounds) else {
+                overlay?.removeFromSuperview()
+                return completion(nil)
+            }
+            self.cacheDisplay(in: self.bounds, to: rep)
+            overlay?.removeFromSuperview()
+
+            // cacheDisplay ignores the layer's corner radius and shadow, so the
+            // exported image gets a rounded clip and a hairline edge (the
+            // screenshot needs contrast against a white README).
+            let image = NSImage(size: self.bounds.size)
+            if let rounded = Self.roundedBitmap(rep, size: self.bounds.size) {
+                image.addRepresentation(rounded)
+            } else {
+                image.addRepresentation(rep)
+            }
+            completion(image)
+        }
+    }
+
+    private static func roundedBitmap(_ source: NSBitmapImageRep,
+                                      size: NSSize) -> NSBitmapImageRep? {
+        guard let output = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                            pixelsWide: source.pixelsWide,
+                                            pixelsHigh: source.pixelsHigh,
+                                            bitsPerSample: 8,
+                                            samplesPerPixel: 4,
+                                            hasAlpha: true,
+                                            isPlanar: false,
+                                            colorSpaceName: .deviceRGB,
+                                            bytesPerRow: 0,
+                                            bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: output) else { return nil }
+        let scale = size.width > 0 ? CGFloat(source.pixelsWide) / size.width : 1
+        let rect = NSRect(x: 0, y: 0,
+                          width: CGFloat(source.pixelsWide),
+                          height: CGFloat(source.pixelsHigh))
+        let radius = DesignTokens.cornerRadius * scale
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).addClip()
+        source.draw(in: rect)
+        NSColor.black.withAlphaComponent(0.10).setStroke()
+        let border = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                                  xRadius: radius, yRadius: radius)
+        border.lineWidth = 1
+        border.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+        return output
+    }
+
     /// Counts the view tree and reports views whose layout is ambiguous. Used
     /// by `sidecar --self-check` so layout regressions fail CI without a screen.
     func layoutReport() -> (subviews: Int, ambiguous: [String]) {

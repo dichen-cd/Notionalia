@@ -11,6 +11,10 @@ looking at, and delegates questions and edits to a local OpenCode agent. It is
 a personal replacement for Notion AI: page context stays local, and every write
 is routed through Notion's MCP tools behind an explicit lock.
 
+<p align="center">
+  <img src="docs/panel.png" width="440" alt="The panel beside a Notion page: a selected sentence, a question, and a streamed answer with a rewrite and a list">
+</p>
+
 ## What it does
 
 - **Reads the page you are on** — selection, visible viewport, outline and the
@@ -255,6 +259,8 @@ Useful tools:
 - `scripts/package.sh` + `scripts/make-icon.swift` — local `.app` bundle.
 - `scripts/build.sh` — package and install to `/Applications`.
 - `scripts/install.sh` — download, verify and install/update from Releases.
+- `scripts/demo-shot.sh` — regenerate `docs/panel.png` from the real panel views
+  with demo copy (no Notion reads, so the image is reproducible and personal).
 - `.build/debug/notionalia --doctor` — config, workspace guard, OpenCode, MCP,
   `notion.db`, Accessibility and Notion in one report.
 - `NOTIONALIA_CONFIG_DIR` / `NOTIONALIA_SERVICE_FILE` — point a test instance at a
