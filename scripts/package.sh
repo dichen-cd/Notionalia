@@ -16,9 +16,10 @@ cp "$BIN" "$APP/Contents/MacOS/notionalia"
 BUNDLE=".build/release/notionalia_SidecarApp.bundle"
 [ -d "$BUNDLE" ] || BUNDLE=$(ls -d .build/release/*_SidecarApp.bundle 2>/dev/null | head -1)
 if [ -n "${BUNDLE:-}" ]; then
+  # Bundle.module searches Bundle.main.resourceURL (Contents/Resources) first,
+  # so the bundle belongs there. Copying it to the bundle root as well would
+  # leave "unsealed contents" and make codesign fail.
   cp -R "$BUNDLE" "$RES/"
-  # SwiftPM's Bundle.module accessor looks next to Bundle.main.bundleURL too.
-  cp -R "$BUNDLE" "$APP/"
 fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -33,8 +34,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Notionalia</string>
   <key>CFBundleDisplayName</key><string>Notionalia</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.1.1</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Di Chen. MIT licensed.</string>

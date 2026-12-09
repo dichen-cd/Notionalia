@@ -15,6 +15,10 @@ public struct SidecarConfig: Codable {
     public var panel = Panel()
     public var context = Context()
     public var render = Render()
+    /// Name of the Notion MCP server in the OpenCode config. Tool ids are
+    /// `<mcpServer>_<tool>`; the write guard and the workspace guard file use
+    /// the same name, so a renamed server stays covered.
+    public var mcpServer = WorkspaceGuardRules.defaultServer
 
     public struct Server: Codable {
         public var baseURL = "http://127.0.0.1:49374"
@@ -152,11 +156,16 @@ public struct SidecarConfig: Codable {
         panel = c.value(.panel, Panel())
         context = c.value(.context, Context())
         render = c.value(.render, Render())
+        mcpServer = c.value(.mcpServer, WorkspaceGuardRules.defaultServer)
+        if mcpServer.trimmingCharacters(in: .whitespaces).isEmpty {
+            mcpServer = WorkspaceGuardRules.defaultServer
+        }
     }
 
     enum CodingKeys: String, CodingKey {
         case server, model, agent, write, session
         case selectionCapture, hotkey, locale, panel, context, render
+        case mcpServer
     }
 }
 
@@ -229,9 +238,19 @@ public final class ConfigStore {
     }
 }
 
+/// Directories shared by the app and its helpers.
+public enum PanelPaths {
+    /// OpenCode sessions for the panel run here, so the workspace guard applies.
+    public static var workspace: String {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/notionalia/workspace", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url.path
+    }
+}
+
 public enum Log {
     public static var url: URL?
-
     public static func write(_ message: String) {
         let line = "[\(Self.stamp())] \(message)\n"
         FileHandle.standardError.write(Data(line.utf8))

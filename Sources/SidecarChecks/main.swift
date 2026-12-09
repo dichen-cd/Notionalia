@@ -184,6 +184,52 @@ for name in ["notion_notion-update-page", "notion_notion-create-pages",
 equal("verb strips double prefix", NotionToolPolicy.verb(of: "notion_notion-update-page"), "update")
 equal("verb strips single prefix", NotionToolPolicy.verb(of: "notion_notion-search"), "search")
 
+// A renamed MCP server moves every tool id; the guard must follow it.
+let alias = "notion_work"
+for name in ["\(alias)_notion-fetch", "\(alias)_notion-search",
+             "\(alias)_notion-get-users", "\(alias)_notion-retrieve-page"] {
+    check("alias read: \(name)", NotionToolPolicy.isRead(name, server: alias))
+}
+for name in ["\(alias)_notion-update-page", "\(alias)_notion-create-pages",
+             "\(alias)_notion-trash-page"] {
+    check("alias write: \(name)", NotionToolPolicy.isWrite(name, server: alias))
+}
+check("alias tool recognised", NotionToolPolicy.isNotionTool("\(alias)_notion-fetch", server: alias))
+check("other server is not Notion",
+      !NotionToolPolicy.isNotionTool("other_search", server: alias))
+check("unknown verb is a write",
+      NotionToolPolicy.isWrite("\(alias)_notion-frobnicate", server: alias))
+check("server name is stripped once for display",
+      NotionToolPolicy.displayName("\(alias)_notion-fetch", server: alias) == "notion-fetch")
+
+// MARK: - Workspace guard
+
+print("== workspace guard ==")
+let guardNotion = WorkspaceGuardRules.content(server: "notion")
+check("guard template is intact", WorkspaceGuardRules.issues(in: guardNotion, server: "notion").isEmpty)
+check("guard template keeps codemode off", guardNotion.contains("\"codemode\": false"))
+check("guard exposes read tools",
+      WorkspaceGuardRules.readTools.allSatisfy { guardNotion.contains("notion_\($0)\": \"allow\"") })
+
+let guardAlias = WorkspaceGuardRules.content(server: alias)
+check("alias guard is intact", WorkspaceGuardRules.issues(in: guardAlias, server: alias).isEmpty)
+check("alias guard names the server", guardAlias.contains("\"\(alias)\": {"))
+check("alias guard is not valid for notion",
+      !WorkspaceGuardRules.issues(in: guardAlias, server: "notion").isEmpty)
+
+let codemodeOn = guardNotion.replacingOccurrences(of: "\"codemode\": false",
+                                                  with: "\"codemode\": true")
+check("codemode drift is reported",
+      WorkspaceGuardRules.issues(in: codemodeOn, server: "notion").contains { $0.contains("codemode") })
+check("empty guard is reported",
+      !WorkspaceGuardRules.issues(in: "{}", server: "notion").isEmpty)
+check("broken JSON is reported",
+      WorkspaceGuardRules.issues(in: "{ not json", server: "notion").contains { $0.contains("valid JSON") })
+check("comments do not hide the rules",
+      WorkspaceGuardRules.issues(in: "// guard\n" + guardNotion, server: "notion").isEmpty)
+check("double slash inside strings survives stripping",
+      WorkspaceGuardRules.stripComments(guardNotion).contains("https://mcp.notion.com/mcp"))
+
 // MARK: - Identity title parsing
 
 print("== identity ==")

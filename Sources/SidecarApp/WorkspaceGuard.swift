@@ -1,7 +1,11 @@
 import Foundation
+import SidecarCore
 
-/// Writes the OpenCode workspace guard on first launch. The file is created
-/// once and never overwritten, so users can tune it.
+/// Owns `~/.local/state/notionalia/workspace/opencode.jsonc`.
+///
+/// The file is created once and never overwritten silently: users may tune it.
+/// Because the write lock depends on it, the app validates it at launch and
+/// offers a repair (which keeps a timestamped backup) when it drifted.
 enum WorkspaceGuard {
     static var fileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -13,47 +17,7 @@ enum WorkspaceGuard {
             .appendingPathComponent(".local/state/sidecar/workspace/opencode.jsonc")
     }
 
-    static let content = """
-    {
-      "$schema": "https://opencode.ai/config.json",
-
-      // Notionalia workspace guard:
-      // Notion MCP tools run individually (not inside Code Mode), so writes
-      // produce a permission request. The panel answers it and also sets
-      // session-level rules: read-only denies writes server-side.
-      "mcp": {
-        "servers": {
-          "notion": {
-            "type": "remote",
-            "url": "https://mcp.notion.com/mcp",
-            "codemode": false,
-            "timeout": { "startup": 30000 }
-          }
-        }
-      },
-
-      "agent": {
-        "plan": {
-          "permission": {
-            "notion_*": "ask",
-            "notion_notion-fetch": "allow",
-            "notion_notion-search": "allow",
-            "notion_notion-memory-search": "allow"
-          }
-        },
-        "build": {
-          "permission": {
-            "notion_*": "ask",
-            "notion_notion-fetch": "allow",
-            "notion_notion-search": "allow",
-            "notion_notion-memory-search": "allow"
-          }
-        }
-      }
-    }
-    """
-
-    static func ensure() {
+    static func ensure(server: String) {
         let manager = FileManager.default
         let directory = fileURL.deletingLastPathComponent()
         try? manager.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -64,7 +28,38 @@ enum WorkspaceGuard {
             return
         }
         guard !manager.fileExists(atPath: fileURL.path) else { return }
-        try? content.write(to: fileURL, atomically: true, encoding: .utf8)
-        Log.write("workspace: wrote guard \(fileURL.path)")
+        try? WorkspaceGuardRules.content(server: server)
+            .write(to: fileURL, atomically: true, encoding: .utf8)
+        Log.write("workspace: wrote guard \(fileURL.path) server=\(server)")
+    }
+
+    /// Problems with the on-disk guard, or an empty array when it is intact.
+    static func issues(server: String) -> [String] {
+        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            return ["\(fileURL.path) is missing"]
+        }
+        return WorkspaceGuardRules.issues(in: text, server: server)
+    }
+
+    /// Rewrites the guard for `server`, keeping the old file as
+    /// `opencode.jsonc.bak-<timestamp>`. Returns the issues that remain.
+    @discardableResult
+    static func repair(server: String) -> [String] {
+        let manager = FileManager.default
+        if manager.fileExists(atPath: fileURL.path) {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backup = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("opencode.jsonc.bak-\(stamp)")
+            try? manager.removeItem(at: backup)
+            try? manager.copyItem(at: fileURL, to: backup)
+            Log.write("workspace: backed up guard to \(backup.lastPathComponent)")
+        }
+        try? manager.createDirectory(at: fileURL.deletingLastPathComponent(),
+                                     withIntermediateDirectories: true)
+        try? WorkspaceGuardRules.content(server: server)
+            .write(to: fileURL, atomically: true, encoding: .utf8)
+        let remaining = issues(server: server)
+        Log.write("workspace: repaired guard server=\(server) remaining=\(remaining.count)")
+        return remaining
     }
 }

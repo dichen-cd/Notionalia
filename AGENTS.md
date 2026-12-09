@@ -10,8 +10,9 @@ keep the old spelling. Settings/history migrate from the pre-rename
 A macOS floating panel that reads the current Notion page and talks to a local
 `opencode serve`. Perception (M1), the panel shell (M2), streaming Q&A (M3),
 sessions/history and MCP writes (M4/M5), the Notion-flat restyle and stability
-work (M6/M6.5), `@` attachments (M7) and local packaging (M9) are in place;
-write diffs/undo (M8) and hardening/CI (M10) are not.
+work (M6/M6.5), `@` attachments (M7), local packaging (M9) and the write-guard
+hardening are in place; write diffs/undo (M8) and change cards are not. CI is a
+deliberate non-goal; see [Non-goals](#non-goals).
 
 ```
 Sources/
@@ -24,6 +25,9 @@ Sources/
 scripts/
   verify.sh         acceptance runner (core checks, live streaming, optional page checks)
   fake-opencode.py  deterministic fake server for UI tests (no model quota)
+  package.sh        builds dist/Notionalia.app
+  build.sh          package + install to /Applications (local development)
+  install.sh        download, verify and install/update from GitHub Releases
 ```
 
 ## Build
@@ -68,6 +72,9 @@ NOTIONALIA_PARTIAL_TEXT="<a fragment of another sentence>" \
 
 # headless panel layout check (works while the screen is locked)
 .build/debug/notionalia --self-check
+
+# one-shot health check: guard, OpenCode, MCP, notion.db, Accessibility
+.build/debug/notionalia --doctor
 
 # run the app (menu-bar item; no Dock icon)
 .build/debug/notionalia
@@ -116,9 +123,20 @@ writes to Notion with no card.
 Notionalia makes the gate real by writing its own workspace a project config
 (`WorkspaceGuard.swift`, installed to `~/.local/state/notionalia/workspace/opencode.jsonc`):
 
-- `mcp.servers.notion.codemode = false` exposes the tools as first-class
-  functions named `notion_<tool>` (e.g. `notion_notion-update-page`).
-- the bundled agent sets `notion_* → ask`.
+- `mcp.servers.<mcpServer>.codemode = false` exposes the tools as first-class
+  functions named `<server>_<tool>` (e.g. `notion_notion-update-page`).
+- the bundled agent sets `<server>_* → ask`.
+
+`mcpServer` in `config.json` (default `notion`) feeds the guard content, the
+session rules and `NotionToolPolicy`, so a renamed server stays covered.
+
+Read-only is enforced twice. The session ruleset denies `<server>_*` and also
+`execute`, `bash`, `edit`, `write`, `patch` — the tools that could reach Notion
+around the prefix (Code Mode) or the local machine. That keeps the lock even if
+the guard file is edited, at the cost of failing closed: with Code Mode back on,
+Notion reads break instead of writes slipping through. The panel validates the
+guard at launch (`WorkspaceGuardRules.issues`) and offers a repair that keeps a
+timestamped backup; `--doctor` reports the same state.
 
 Verified end-to-end: a write raises `permission.asked` with
 `action = notion_notion-update-page` and structured `metadata.input`; replying
@@ -166,7 +184,7 @@ point an instance at a throwaway config / fake server for tests.
 | Context | Every turn: `[page]` (+lastEdited), `[outline]` (headings with block IDs), `[viewport]` (AX visible text). `[document]` only on the first turn for a page, when `lastEdited` changed, or after Re-inject. |
 | Attachments | Type `@` in the composer to search local pages and attach them as chips (with a token estimate). Attached pages are rendered into an `[attached]` prompt layer for that one message. |
 | Settings | The status menu opens a settings window for hotkey, default agent, page/global scope, read-only default and launch at login. A fresh config opens it automatically. Login launch uses a `app.notionalia` LaunchAgent. |
-| Packaging | `scripts/package.sh` builds `dist/Notionalia.app` (LSUIElement, ad-hoc signed, executable `notionalia`) and generates `AppIcon.icns` from `scripts/icon.svg` via `scripts/make-icon.swift` (plate, inset, shadow). The menu bar uses `Resources/menubar.svg` — the front panel as a solid tile with the N knocked out, 18pt template image, deliberately not an outlined N so it cannot be confused with Notion's own menu bar item. Login launch uses a user LaunchAgent. |
+| Packaging | `scripts/package.sh` builds `dist/Notionalia.app` (LSUIElement, ad-hoc signed, executable `notionalia`) and generates `AppIcon.icns` from `scripts/icon.svg` via `scripts/make-icon.swift` (plate, inset, shadow). `scripts/build.sh` packages + installs locally; `scripts/install.sh` is the user-facing download/verify/install/update path (unversioned `Notionalia.zip` + `SHA256SUMS` release assets make `latest/download` stable, and an unchanged binary hash skips the replace to keep the Accessibility grant). The menu bar uses `Resources/menubar.svg` — the front panel as a solid tile with the N knocked out, 18pt template image, deliberately not an outlined N so it cannot be confused with Notion's own menu bar item. Login launch uses a user LaunchAgent. |
 | History | A popover lists every session this panel created, grouped by page and labelled with its last user message (persisted in `sessions.json`, restart-safe). Selecting one replays its stored messages in chronological order (context layers stripped, reasoning folded under "Thinking", tool steps folded under "Tools · N") and adopts it; each row can be removed from the list (the server session is kept). crossing pages blocks sending until Notion is back on that page. |
 | Page scope | `session.scope = "page"` (default): each page keeps its own session, restored automatically on page switch and app launch. `"global"` keeps one session across pages and posts a "Switched to …" notice when the page changes. |
 | Chip | Before a message: `will inject` ↔ `won't inject` (a real, reversible choice; declining also stops automatic injection for the session). In context / may be compacted: click opens a popover with injected chars, turn, last edit, Re-inject and Start new session. |
@@ -175,6 +193,21 @@ point an instance at a throwaway config / fake server for tests.
 Headless equivalent: `.build/debug/notionalia-chat --text "…" --json` (creates a
 session, streams, deletes it), `--reuse` to keep one, `--sweep` to clear stale
 `notionalia-chat` sessions.
+
+## Non-goals
+
+Considered and declined. Each one is a real trade-off, not an oversight; revisit
+only with evidence that the cost changed.
+
+| Item | Why not |
+|---|---|
+| CI / GitHub Actions | `notionalia-checks`, `--self-check`, `verify.sh` and `check-i18n.py` run locally in seconds; a workflow adds maintenance without catching anything they miss. |
+| Universal binary / Intel prebuilt | Intel Macs are at the end of their support life; source builds cover them, and there is no Intel machine here to test on. |
+| Side/center peek context | Detecting a peek means guessing at an AX overlay's structure, which breaks whenever Notion changes its tree. Opening the page full screen is one click. |
+| Waiting for `notion.db` to refresh before computing a diff | The cache lags a few seconds; a pre-write snapshot is the only way to recover the previous text, and waiting adds nothing. |
+| Attachment total budget | Each attachment is already capped by `context.maxDocChars`; multi-page compaction has not been observed. |
+| Automatic write undo | MCP has no transactions. A change card with the request payload is honest; an undo button would not be. |
+| Notarization | Needs a paid Developer ID and a release pipeline; documented instead as "Open Anyway" plus a re-granted Accessibility permission. |
 
 ## Known limits
 - AX title, viewport and clipboard capture need an **unlocked screen and a
@@ -189,6 +222,12 @@ session, streams, deletes it), `--reuse` to keep one, `--sweep` to clear stale
   and says so once per view.
 - Database views (`collection_view`) are reported as `[[database view]]`; rows
   are not expanded in v1.
+- Side/center peek: a record opened from a database view is still that database
+  window, so the panel keeps viewport + selection and no page body. Open the row
+  as a full page to give it its own identity and document.
+- Prebuilt releases are arm64 only. The code cross-compiles for x86_64 (macOS 14
+  deployment target) but there is no Intel machine to build or test on, so Intel
+  users compile from source.
 
 ## Measure
 

@@ -24,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        WorkspaceGuard.ensure()
+        WorkspaceGuard.ensure(server: store.config.mcpServer)
         prepareDirectories()
         LoginItem.reconcile()
         Log.write("notionalia started; config \(store.configURL.path)")
@@ -144,6 +144,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.target = self
         menu.addItem(config)
 
+        let diagnostics = NSMenuItem(title: L10n.t("status.diagnostics"),
+                                     action: #selector(showDiagnostics), keyEquivalent: "")
+        diagnostics.target = self
+        menu.addItem(diagnostics)
+
         menu.addItem(.separator())
 
         let quit = NSMenuItem(title: L10n.t("status.quit"),
@@ -210,6 +215,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func revealConfig() {
         NSWorkspace.shared.activateFileViewerSelecting([store.configURL])
+    }
+
+    @objc private func showDiagnostics() {
+        Task { @MainActor in
+            let report = await Doctor.report(store: store)
+            let alert = NSAlert()
+            alert.messageText = L10n.t("status.diagnostics")
+            alert.informativeText = report.text
+            alert.alertStyle = report.ok ? .informational : .warning
+            alert.addButton(withTitle: L10n.t("diagnostics.copy"))
+            alert.addButton(withTitle: L10n.t("diagnostics.close"))
+            if alert.runModal() == .alertFirstButtonReturn {
+                let board = NSPasteboard.general
+                board.clearContents()
+                board.setString(report.text, forType: .string)
+            }
+        }
     }
 
     @objc private func quit() {

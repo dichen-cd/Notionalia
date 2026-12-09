@@ -133,5 +133,11 @@
   "settings.login": "Launch at login",
   "settings.login_failed": "Could not update the login item.",
   "settings.welcome": "Welcome to Notionalia. Set your hotkey, agent and scope.",
-  "header.close.tooltip": "Hide panel (the hotkey brings it back)"
+  "header.close.tooltip": "Hide panel (the hotkey brings it back)",
+  "guard.warning": "The write guard was edited, so read-only may not block Notion writes.",
+  "guard.fix": "Repair",
+  "guard.fixed": "Write guard repaired. The previous file is kept as a backup.",
+  "status.diagnostics": "Diagnostics…",
+  "diagnostics.copy": "Copy",
+  "diagnostics.close": "Close"
 }

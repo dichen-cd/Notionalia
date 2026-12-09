@@ -155,6 +155,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     var onRetry: (() -> Void)?
     var onClearSelection: (() -> Void)?
     var onOpenAccessibility: (() -> Void)?
+    var onRepairGuard: (() -> Void)?
     var onSend: ((String) -> Void)?
     var onStop: (() -> Void)?
     var onAgentChange: ((String) -> Void)?
@@ -220,6 +221,13 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private let trustLabel = NSTextField(labelWithString: "")
     private let trustButton = NSButton()
 
+    // Workspace guard banner (shown when the guard file drifted)
+    private let guardBar = NSView()
+    private let guardLabel = NSTextField(labelWithString: "")
+    private let guardButton = NSButton()
+    private var guardHeight: NSLayoutConstraint!
+    private let mcpServer: String
+
     // Capsule
     private let capsuleButton = NSButton()
     private var pageTitleText: String?
@@ -240,6 +248,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private var inputBar: NSView!
 
     init(config: SidecarConfig) {
+        mcpServer = config.mcpServer
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = DesignTokens.cornerRadius
@@ -255,6 +264,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         buildPermissionBar()
         buildFooter()
         buildTrustBar()
+        buildGuardBar()
         buildCapsule()
         buildResizeHandle()
         layoutChrome()
@@ -815,9 +825,8 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     func showTool(_ name: String?) {
         let display = name.map { value -> String in
-            value.hasPrefix("notion_notion-")
-                ? String(value.dropFirst("notion_".count))
-                : value
+            let prefix = "\(mcpServer)_"
+            return value.lowercased().hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
         }
         toolLabel.stringValue = display.map { L10n.t("tool.using", $0) } ?? L10n.t("tool.running")
         toolHeight.constant = 22
@@ -1000,6 +1009,43 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustBar.isHidden = true
     }
 
+    // MARK: - Workspace guard banner
+
+    private func buildGuardBar() {
+        guardBar.wantsLayer = true
+        guardBar.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.10).cgColor
+        guardBar.translatesAutoresizingMaskIntoConstraints = false
+
+        guardLabel.stringValue = L10n.t("guard.warning")
+        guardLabel.font = .systemFont(ofSize: 11.5)
+        guardLabel.textColor = .labelColor
+        guardLabel.lineBreakMode = .byWordWrapping
+        guardLabel.maximumNumberOfLines = 3
+        guardLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        guardButton.title = L10n.t("guard.fix")
+        guardButton.bezelStyle = .inline
+        guardButton.isBordered = false
+        guardButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        guardButton.contentTintColor = .controlAccentColor
+        guardButton.target = self
+        guardButton.action = #selector(repairGuardTapped)
+        guardButton.translatesAutoresizingMaskIntoConstraints = false
+
+        [guardLabel, guardButton].forEach(guardBar.addSubview)
+        NSLayoutConstraint.activate([
+            guardLabel.leadingAnchor.constraint(equalTo: guardBar.leadingAnchor, constant: 12),
+            guardLabel.topAnchor.constraint(equalTo: guardBar.topAnchor, constant: 6),
+            guardLabel.trailingAnchor.constraint(lessThanOrEqualTo: guardButton.leadingAnchor, constant: -8),
+            guardButton.trailingAnchor.constraint(equalTo: guardBar.trailingAnchor, constant: -12),
+            guardButton.centerYAnchor.constraint(equalTo: guardBar.centerYAnchor),
+        ])
+        addSubview(guardBar)
+        guardHeight = guardBar.heightAnchor.constraint(equalToConstant: 0)
+        guardHeight.isActive = true
+        guardBar.isHidden = true
+    }
+
     // MARK: - Capsule
 
     private func buildCapsule() {
@@ -1055,9 +1101,13 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             trustBar.trailingAnchor.constraint(equalTo: trailingAnchor),
             trustBar.topAnchor.constraint(equalTo: headerLine.bottomAnchor),
 
+            guardBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            guardBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            guardBar.topAnchor.constraint(equalTo: trustBar.bottomAnchor),
+
             contextBar.leadingAnchor.constraint(equalTo: leadingAnchor),
             contextBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            contextBar.topAnchor.constraint(equalTo: trustBar.bottomAnchor),
+            contextBar.topAnchor.constraint(equalTo: guardBar.bottomAnchor),
 
             selectionRow.leadingAnchor.constraint(equalTo: leadingAnchor),
             selectionRow.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -1332,6 +1382,11 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustHeight.constant = visible ? 46 : 0
     }
 
+    func showGuardBanner(_ visible: Bool) {
+        guardBar.isHidden = !visible
+        guardHeight.constant = visible ? 54 : 0
+    }
+
     func setCollapsed(_ collapsed: Bool) {
         capsuleButton.isHidden = !collapsed
         resizeHandle.isHidden = collapsed
@@ -1342,6 +1397,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         // Rows with dynamic visibility keep their own state when expanded.
         selectionRow.isHidden = collapsed || selectionLabel.stringValue.isEmpty
         trustBar.isHidden = collapsed || trustHeight.constant == 0
+        guardBar.isHidden = collapsed || guardHeight.constant == 0
         if collapsed {
             window?.makeFirstResponder(nil)
         }
@@ -1723,6 +1779,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
     @objc private func clearSelectionTapped() { onClearSelection?() }
     @objc private func openAccessibilityTapped() { onOpenAccessibility?() }
+    @objc private func repairGuardTapped() { onRepairGuard?() }
 
 
     @objc private func sendTapped() {

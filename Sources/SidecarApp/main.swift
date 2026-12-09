@@ -2,6 +2,18 @@ import AppKit
 import SidecarCore
 
 MainActor.assumeIsolated {
+    if CommandLine.arguments.contains("--doctor") {
+        // Headless health check: same report as the menu's Diagnostics item.
+        let store = ConfigStore()
+        var report: Doctor.Report?
+        Task { report = await Doctor.report(store: store) }
+        while report == nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        print(report!.text)
+        exit(report!.ok ? 0 : 1)
+    }
+
     if CommandLine.arguments.contains("--self-check") {
         // Headless: construct the panel with a throwaway config directory and
         // validate Auto Layout without showing a window or touching TCC.
@@ -28,6 +40,8 @@ MainActor.assumeIsolated {
         let configText = (try? String(contentsOf: store.configURL, encoding: .utf8)) ?? ""
         let hasNulls = configText.contains("\"id\" : null") && configText.contains("\"providerID\" : null")
         print("config self-check: \(hasNulls ? "model id/providerID nulls present" : "missing nulls")")
+        let guardIssues = WorkspaceGuard.issues(server: store.config.mcpServer)
+        print("guard self-check: \(guardIssues.isEmpty ? "intact" : guardIssues.joined(separator: "; "))")
         print("l10n self-check: \(L10n.t("app.name"))")
         if L10n.t("app.name") == "app.name" {
             print("l10n self-check: en.json missing from bundle")

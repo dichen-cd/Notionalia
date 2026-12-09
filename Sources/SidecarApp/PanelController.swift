@@ -107,6 +107,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         wireCallbacks()
         wireChat()
         chat.isReadOnly = readOnly
+        chat.mcpServer = store.config.mcpServer
+        wireGuard()
         notion.warmUp()
         loadModelsIfNeeded()
         cleanupSessions()
@@ -284,6 +286,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         startFollowTimer()
         updateTrustBanner()
+        updateGuardBanner()
         Log.write("panel: shown (focus=\(focusInput))")
     }
 
@@ -598,6 +601,32 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private func updateTrustBanner() {
         root.showTrustBanner(!AX.isTrusted)
+    }
+
+    // MARK: - Workspace guard
+
+    private func wireGuard() {
+        root.onRepairGuard = { [weak self] in
+            guard let self else { return }
+            let remaining = WorkspaceGuard.repair(server: self.store.config.mcpServer)
+            self.root.showGuardBanner(!remaining.isEmpty)
+            if remaining.isEmpty {
+                self.root.appendAssistantNotice(L10n.t("guard.fixed"))
+                Log.write("guard: repaired from the panel")
+            } else {
+                for issue in remaining { Log.write("guard: still broken: \(issue)") }
+            }
+        }
+    }
+
+    /// The write lock depends on the guard file, so surface drift instead of
+    /// degrading silently.
+    private func updateGuardBanner() {
+        let issues = WorkspaceGuard.issues(server: store.config.mcpServer)
+        if !issues.isEmpty {
+            Log.write("guard: \(issues.joined(separator: "; "))")
+        }
+        root.showGuardBanner(!issues.isEmpty)
     }
 
     // MARK: - Placement

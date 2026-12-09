@@ -29,7 +29,8 @@ is routed through Notion's MCP tools behind an explicit lock.
 
 ## Requirements
 
-- macOS 14 or newer (Apple silicon or Intel)
+- macOS 14 or newer — prebuilt releases are Apple silicon only; Intel Macs can
+  [build from source](#intel-macs)
 - Notion desktop app, signed in
 - [OpenCode](https://opencode.ai) installed, with a Notion MCP server configured
   and authenticated (`opencode mcp auth notion` or the TUI `/mcps` flow)
@@ -37,6 +38,19 @@ is routed through Notion's MCP tools behind an explicit lock.
 - Accessibility permission for Notionalia
 
 ## Install
+
+### One line
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dichen-cd/Notionalia/main/scripts/install.sh | bash
+```
+
+The script downloads the latest release, verifies its SHA-256, quits a running
+copy, replaces `/Applications/Notionalia.app`, clears the quarantine flag and
+opens the Accessibility pane. Run it again to update. It also accepts
+`--version 0.1.0`, `--dry-run`, `--uninstall` and `--no-open`; download the file
+first (`curl -fsSLO …/install.sh && bash install.sh`) if you would rather read it
+before running it.
 
 ### Download
 
@@ -46,6 +60,20 @@ and move `Notionalia.app` to **Applications**.
 Release builds are not notarized yet. If macOS blocks the first launch, open
 **System Settings → Privacy & Security**, choose **Open Anyway**, or run
 `xattr -dr com.apple.quarantine /Applications/Notionalia.app`.
+
+### Intel Macs
+
+Prebuilt releases are Apple silicon only: the maintainer has no Intel machine to
+build or test on. From source, the same code builds for x86_64 with a macOS 14
+deployment target:
+
+```bash
+git clone https://github.com/dichen-cd/Notionalia && cd Notionalia
+./scripts/build.sh
+```
+
+That compiles a release build, packages `dist/Notionalia.app` and copies it to
+**Applications**. Use `./scripts/build.sh --no-install` to stop after packaging.
 
 ### From source
 
@@ -59,8 +87,8 @@ swift build
 ### Build the app bundle
 
 ```bash
-./scripts/package.sh          # builds dist/Notionalia.app
-./scripts/install.sh          # copies it to /Applications and launches it
+./scripts/build.sh            # release build, dist/Notionalia.app, install, launch
+./scripts/package.sh          # bundles only, no install
 ```
 
 Or drag `dist/Notionalia.app` to `/Applications` yourself.
@@ -104,7 +132,13 @@ running, the panel says so instead of hanging.
 On first launch Notionalia writes a workspace guard at
 `~/.local/state/notionalia/workspace/opencode.jsonc`. It exposes Notion MCP tools
 individually (not inside Code Mode) and marks `notion_*` as `ask`, so writes can
-be controlled. The file is created once and never overwritten.
+be controlled. The file is created once and is not overwritten silently.
+
+Because the lock depends on it, the guard is checked at launch and by
+`--doctor`. If it was edited into a state that would weaken the lock (Code Mode
+back on, the `notion_*` rule removed, invalid JSON), the panel shows a red bar
+with **Repair**, which rewrites the file and keeps the old one as
+`opencode.jsonc.bak-<timestamp>`.
 
 ## Usage
 
@@ -183,7 +217,12 @@ Config lives at
 | `session.scope` | `page` or `global` |
 | `write.defaultMode` | `readonly` or `write` |
 | `context.maxDocChars` | Document truncation budget |
+| `mcpServer` | Name of the Notion MCP server in OpenCode (default `notion`) |
 | `model.id` / `model.providerID` | Optional explicit model |
+
+If your Notion MCP server is named something else, set `mcpServer` to that name.
+The workspace guard, the session permission rules and the tool classifier all
+follow it, so `my-notion_notion-update-page` is still treated as a write.
 
 ## Privacy and security
 
@@ -214,6 +253,10 @@ Useful tools:
   (`normal`, `SLOW`, `CODE`, `BOLD`, `ERROR`, `WRITE`, `SHELL`, `TOOL`, `MULTI`, `FLAKY`, `IMAGE`, `COMPACT`, `WAIT`).
 - `.build/debug/notionalia-chat --text "…" --json` — headless one-turn client.
 - `scripts/package.sh` + `scripts/make-icon.swift` — local `.app` bundle.
+- `scripts/build.sh` — package and install to `/Applications`.
+- `scripts/install.sh` — download, verify and install/update from Releases.
+- `.build/debug/notionalia --doctor` — config, workspace guard, OpenCode, MCP,
+  `notion.db`, Accessibility and Notion in one report.
 - `NOTIONALIA_CONFIG_DIR` / `NOTIONALIA_SERVICE_FILE` — point a test instance at a
   throwaway config or a fake server.
 
@@ -233,6 +276,7 @@ Agent and milestone notes live in [AGENTS.md](AGENTS.md).
 
 | Symptom | Check |
 |---|---|
+| Anything looks broken | Run `/Applications/Notionalia.app/Contents/MacOS/notionalia --doctor` (or the menu's **Diagnostics…**): guard, OpenCode, MCP, `notion.db`, Accessibility and Notion in one report. |
 | Panel does not appear | Is Notion frontmost? Try ⌥Space. Grant Accessibility. Check the status menu. |
 | “Cannot reach opencode serve” | Start `opencode serve`; verify host/port/password in `service.json`. |
 | Model list is empty | The server could not resolve a location; restart OpenCode and reopen the picker. |
@@ -240,6 +284,23 @@ Agent and milestone notes live in [AGENTS.md](AGENTS.md).
 | Writes are blocked | The lock is read-only. Unlock it; the session permissions switch to allow. |
 | Free usage limit (429) | Pick another model in the model picker, then Retry. |
 | Packaged app has no permissions | Grant Accessibility to `dist/Notionalia.app` separately; TCC is per binary path. |
+
+## Limits
+
+These are deliberate, not TODO items (see [AGENTS.md](AGENTS.md) for the
+reasoning):
+
+- **Apple silicon only** for prebuilt releases. Intel Macs build from source,
+  and the maintainer has no Intel machine to test on.
+- **No notarization.** The app is ad-hoc signed, so Gatekeeper asks once and
+  Accessibility has to be granted again after every update.
+- **No auto-updater.** Updating means running `install.sh` again.
+- **Database views, including side/center peek,** get the viewport and selection
+  only — no page body. Open the row as a full page to ask about it.
+- **No Dock icon.** The app lives in the menu bar, where a menu bar manager may
+  hide it; ⌘-drag it into view.
+- **No undo for writes.** Write mode edits Notion through MCP, which has no
+  transactions.
 
 ## License
 
@@ -257,9 +318,10 @@ personal project, not affiliated with either.
 
 ## Status and design notes
 
-Milestones M1–M5 are complete; M6.5 (stability), M7 (`@` attachments) and M9
-(local packaging, login launch, first-run settings) are done. M8 (write diffs,
-undo, page-scoped writes) and M10 (hardening/CI) remain.
+Milestones M1–M5 are complete; M6.5 (stability), M7 (`@` attachments), M9
+(local packaging, login launch, first-run settings) and the write-guard
+hardening are done. M8 (write diffs, page-scoped writes) remains; see
+[AGENTS.md](AGENTS.md) for what is deliberately out of scope.
 
 The app icon combines the OpenCode square with a Notion-style **N** and is drawn
 as a vector source (`scripts/icon.svg`). `scripts/make-icon.swift` adds the

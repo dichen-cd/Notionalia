@@ -43,6 +43,14 @@ final class ChatSession {
     /// ruleset enforces it server-side; the event handler below is a fallback.
     var isReadOnly = true
 
+    /// MCP server name the guard rules are built for (`config.mcpServer`).
+    var mcpServer = WorkspaceGuardRules.defaultServer
+
+    /// Tools that bypass a `notion_*` rule when Code Mode is on (or that touch
+    /// the local machine). Read-only denies them too, so a tampered guard file
+    /// cannot turn into a silent write.
+    static let readOnlyDenied = ["execute", "bash", "edit", "write", "patch"]
+
     private var pendingPermission: PermissionRequest?
     private var deniedPermission = false
     private var blockedNoticeShown = false
@@ -60,12 +68,7 @@ final class ChatSession {
     private var injected = Set<String>()
     private var firstTokenLogged = false
 
-    let directory: String = {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/state/notionalia/workspace", isDirectory: true)
-        try? FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-        return path.path
-    }()
+    let directory: String = PanelPaths.workspace
 
     // MARK: - Connection
 
@@ -187,21 +190,26 @@ final class ChatSession {
         }
     }
 
-    /// Read-only denies every Notion tool; reads are then re-allowed. Write
-    /// mode allows writes outright: the panel lock is the gate.
+    /// Read-only denies every Notion tool and the tools that could reach it
+    /// around the prefix (`execute` runs Code Mode); reads are then re-allowed.
+    /// Write mode allows writes outright: the panel lock is the gate.
     private func applySessionPermissions(_ sessionID: String) async {
         guard let client else { return }
         var rules: [[String: String]] = [[
-            "action": "notion_*", "resource": "*",
+            "action": "\(mcpServer)_*", "resource": "*",
             "effect": isReadOnly ? "deny" : "allow",
         ]]
-        for tool in ["notion_notion-fetch", "notion_notion-search",
-                     "notion_notion-memory-search"] {
-            rules.append(["action": tool, "resource": "*", "effect": "allow"])
+        for tool in WorkspaceGuardRules.readTools {
+            rules.append(["action": "\(mcpServer)_\(tool)", "resource": "*", "effect": "allow"])
+        }
+        if isReadOnly {
+            for action in Self.readOnlyDenied {
+                rules.append(["action": action, "resource": "*", "effect": "deny"])
+            }
         }
         do {
             try await client.updateSessionPermissions(sessionID: sessionID, permissions: rules)
-            Log.write("permissions: session \(sessionID) -> \(isReadOnly ? "read-only (deny writes)" : "write (allow)")")
+            Log.write("permissions: session \(sessionID) -> \(isReadOnly ? "read-only (deny writes)" : "write (allow)") server=\(mcpServer)")
         } catch {
             Log.write("permissions: session update failed: \(error.localizedDescription)")
         }
@@ -219,16 +227,6 @@ final class ChatSession {
     func rejectPendingPermission() {
         guard let request = pendingPermission else { return }
         reply(request, decision: "reject", message: "Turn ended before approval")
-    }
-
-    /// Notion read tools (fetch/search/get/list/query/…) are safe in both
-    /// modes; only writes should ask or be blocked.
-    private static func isReadOnlyNotionTool(_ action: String) -> Bool {
-        guard action.lowercased().contains("notion") else { return false }
-        let lowered = action.lowercased()
-        let markers = ["fetch", "search", "get", "list", "query", "retrieve",
-                       "read", "describe", "find"]
-        return markers.contains { lowered.contains($0) }
     }
 
     private func reply(_ request: PermissionRequest, decision: String, message: String? = nil) {
@@ -259,7 +257,7 @@ final class ChatSession {
         onPermissionResolved?()
         if client == nil { client = try? OpenCodeClient() }
         self.sessionID = sessionID
-        if let client { Task { await applySessionPermissions(sessionID) } }
+        if client != nil { Task { await applySessionPermissions(sessionID) } }
         accumulator.reset()
         idleTimer?.invalidate()
         stallTimer?.invalidate()
@@ -405,12 +403,11 @@ final class ChatSession {
 
         case "permission.asked":
             guard streaming, let id = event.permissionID else { return }
-            let rawAction = event.permissionAction ?? "notion_write"
-            let action = rawAction.replacingOccurrences(of: "notion_", with: "")
-            let request = PermissionRequest(id: id, action: action)
-            let isNotion = rawAction.lowercased().contains("notion")
-            if isNotion {
-                if Self.isReadOnlyNotionTool(rawAction) {
+            let rawAction = event.permissionAction ?? "\(mcpServer)_write"
+            let request = PermissionRequest(
+                id: id, action: NotionToolPolicy.displayName(rawAction, server: mcpServer))
+            if NotionToolPolicy.isNotionTool(rawAction, server: mcpServer) {
+                if NotionToolPolicy.isRead(rawAction, server: mcpServer) {
                     reply(request, decision: "once", message: "Notion read")
                     return
                 }
@@ -429,7 +426,17 @@ final class ChatSession {
                 }
                 return
             }
-            // Non-Notion tools are rare; keep a manual card for those.
+            // Non-Notion tools are rare. Read-only refuses the ones that could
+            // reach Notion (Code Mode) or write to the machine.
+            if isReadOnly, Self.readOnlyDenied.contains(rawAction.lowercased()) {
+                deniedPermission = true
+                if !blockedNoticeShown {
+                    blockedNoticeShown = true
+                    onNotice?(L10n.t("notice.write_blocked"))
+                }
+                reply(request, decision: "reject", message: "Sidecar is read-only")
+                return
+            }
             pendingPermission = request
             onPermission?(request)
 

@@ -103,6 +103,23 @@ fi
 
 if [ -x .build/debug/notionalia ]; then ok "notionalia app binary built"; else bad "notionalia app binary missing"; fi
 
+echo "== scripts =="
+for script in scripts/build.sh scripts/install.sh scripts/package.sh; do
+  if bash -n "$script" 2>/dev/null; then ok "$(basename "$script") parses"; else bad "$(basename "$script") syntax"; fi
+done
+if [ -x scripts/build.sh ] && [ -x scripts/install.sh ]; then
+  ok "build/install scripts are executable"
+else
+  bad "build/install scripts are not executable"
+fi
+if scripts/install.sh --dry-run > "$TMP/install-dry.txt" 2>&1 &&
+   grep -q "target: /Applications/Notionalia.app" "$TMP/install-dry.txt"; then
+  ok "installer dry run"
+else
+  bad "installer dry run"
+  sed -n '1,6p' "$TMP/install-dry.txt"
+fi
+
 echo "== cache =="
 "$BIN" --dictionary > "$TMP/dict.json" 2>/dev/null
 COUNT=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$TMP/dict.json" 2>/dev/null || echo 0)
