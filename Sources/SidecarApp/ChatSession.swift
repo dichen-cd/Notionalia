@@ -20,6 +20,9 @@ final class ChatSession {
     var onError: ((String) -> Void)?
     var onCompaction: (() -> Void)?
     var onSessionCreated: ((String, String, String) -> Void)?
+    /// Server-generated title (OpenCode summarises the first prompt). The
+    /// second argument is the new title, not the page name.
+    var onSessionRenamed: ((String, String) -> Void)?
     var onPermission: ((PermissionRequest) -> Void)?
     var onPermissionResolved: (() -> Void)?
     var onToolActivity: ((String?) -> Void)?
@@ -122,9 +125,10 @@ final class ChatSession {
     private func requireSession(agent: String, title: String) async throws -> String {
         if let sessionID { return sessionID }
         let client = try connect()
-        let id = try await client.createSession(directory: directory,
-                                                title: title.isEmpty ? "Notionalia" : title,
-                                                agent: agent)
+        // No title: OpenCode names the session with an LLM summary after the
+        // first prompt (`session.renamed`). A preset title would silence it;
+        // `title` here is only the local page-name fallback for history.
+        let id = try await client.createSession(directory: directory, title: nil, agent: agent)
         sessionID = id
         injected.removeAll()
         Log.write("chat: session created \(id) agent=\(agent) dir=\(directory)")
@@ -376,6 +380,11 @@ final class ChatSession {
             let notice = deniedPermission ? nil : L10n.t("notice.stopped")
             deniedPermission = false
             finishTurn(notice: notice)
+
+        case "session.renamed":
+            guard let title = event.title, !title.isEmpty else { return }
+            Log.write("chat: session renamed to \(title)")
+            onSessionRenamed?(sessionID, title)
 
         case "session.compaction.ended":
             Log.write("chat: context compacted by the server")

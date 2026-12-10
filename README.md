@@ -154,8 +154,10 @@ with **Repair**, which rewrites the file and keeps the old one as
 - The first message on a page includes the full page body; later messages send
   the outline and the visible viewport only. The chip shows whether the page is
   **in context**, **may be compacted**, or **not in context**.
-- **Enter** sends; **Shift+Enter** inserts a newline; the composer grows to
-  132pt and then scrolls. IME composition is respected before Enter sends.
+- **Enter** sends; **Shift+Enter** inserts a newline; the composer wraps and
+  grows with the prompt, then scrolls past 132pt. IME composition is respected
+  before Enter sends. **⌘C / ⌘V / ⌘X / ⌘A** work in the composer and in the
+  transcript.
 
 ### Attach other pages with `@`
 
@@ -191,11 +193,12 @@ agent is running, and a finished tool leaves an inline `tool · done · 0.9s` ro
 
 ### History
 
-The clock button lists this panel's sessions, grouped by page and labelled with
-the last user message. Selecting one replays it (reasoning folded under
-*Thinking*, tools under *Tools*), restores the agent/model, and lets you
-continue. Rows can be removed from the panel list without deleting the server
-session.
+The clock button lists this panel's sessions, grouped under the Notion page
+they were started on. Each row is named by OpenCode's LLM summary of the
+conversation (the last user message stands in until the first reply arrives).
+Selecting one replays it (reasoning folded under *Thinking*, tools under
+*Tools*), restores the agent/model, and lets you continue. Rows can be removed
+from the panel list without deleting the server session.
 
 ### Settings
 

@@ -3,7 +3,11 @@ import Foundation
 /// One session this panel created, persisted so history survives restarts.
 struct PanelSessionRecord: Codable, Equatable {
     var id: String
+    /// Session name: OpenCode's LLM summary, or the page name until it arrives.
     var title: String
+    /// The Notion page the session was started on. Kept separately so history
+    /// can show both the session name and the page name.
+    var pageTitle: String?
     var pageID: String?
     var agent: String
     var model: String?
@@ -28,6 +32,12 @@ final class SessionRegistry {
         if let data = try? Data(contentsOf: url),
            let decoded = try? JSONDecoder().decode([PanelSessionRecord].self, from: data) {
             records = decoded
+            // Older records used the page name as the session title. Keep the
+            // page label and leave `title` equal to it; the history row then
+            // falls back to the preview instead of repeating the header.
+            for index in records.indices where records[index].pageTitle == nil {
+                records[index].pageTitle = records[index].title
+            }
         }
     }
 

@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         _ = controller
+        Self.installEditMenu()
         buildStatusItem()
         observeWorkspace()
         registerHotKey()
@@ -60,6 +61,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Setup
+
+    /// The app has no visible menu bar (accessory/LSUIElement), but ⌘C, ⌘V,
+    /// ⌘X, ⌘A and undo are menu key equivalents in AppKit. Without an Edit
+    /// menu they never reach the composer or the transcript web view, so the
+    /// panel would ignore every copy/paste shortcut.
+    static func installEditMenu() {
+        let edit = NSMenu(title: L10n.t("menu.edit"))
+        edit.addItem(withTitle: L10n.t("menu.undo"), action: #selector(UndoManager.undo), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: L10n.t("menu.redo"), action: #selector(UndoManager.redo), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: L10n.t("menu.cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: L10n.t("menu.copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: L10n.t("menu.paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: L10n.t("menu.select_all"), action: #selector(NSStandardKeyBindingResponding.selectAll(_:)), keyEquivalent: "a")
+
+        let main = NSMenu()
+        let editItem = NSMenuItem(title: L10n.t("menu.edit"), action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+        main.addItem(editItem)
+        NSApplication.shared.mainMenu = main
+    }
 
     private func prepareDirectories() {
         let logs = store.directory.appendingPathComponent("logs", isDirectory: true)

@@ -40,6 +40,19 @@ MainActor.assumeIsolated {
         let controller = PanelController(store: store)
         controller.selfCheck()
 
+        controller.selfCheckComposer()
+
+        // AppKit routes ⌘C/⌘V through the main menu even for an accessory
+        // app. `--self-check` builds it to prove the wiring stays.
+        AppDelegate.installEditMenu()
+        let editItems = NSApp.mainMenu?.items.first?.submenu?.items ?? []
+        let pasteItem = editItems.first { $0.keyEquivalent == "v" }
+        let copyItem = editItems.first { $0.keyEquivalent == "c" }
+        let menuOK = pasteItem?.action == #selector(NSText.paste(_:))
+            && copyItem?.action == #selector(NSText.copy(_:))
+        print("edit menu self-check: \(menuOK ? "copy/paste wired" : "missing")")
+        if !menuOK { exit(13) }
+
         let assets = TranscriptWebView.assetReport()
         print("web self-check: \(assets.files) required assets present")
         if !assets.missing.isEmpty {

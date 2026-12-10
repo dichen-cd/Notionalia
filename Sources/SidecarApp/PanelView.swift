@@ -569,7 +569,10 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         inputScroll.drawsBackground = false
         inputScroll.hasHorizontalScroller = false
         inputScroll.autohidesScrollers = true
-        inputTextView.frame = NSRect(x: 0, y: 0, width: 300, height: 20)
+        // Overlay scrollers do not steal width from the clip view, so showing
+        // the vertical scroller cannot rewrap the text or clip its right edge.
+        inputScroll.scrollerStyle = .overlay
+        inputTextView.frame = NSRect(x: 0, y: 0, width: 0, height: 20)
         inputScroll.documentView = inputTextView
         inputScroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -630,13 +633,30 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guard let container = inputTextView.textContainer,
               let layout = inputTextView.layoutManager else { return }
         let width = max(20, inputScroll.contentSize.width)
+        let line = inputTextView.font?.boundingRectForFont.height ?? 17
+        // The text view's frame drives both wrapping (width) and scrolling
+        // (height). Autoresizing can leave it wider than the clip view by the
+        // initial 300pt seed frame, and then text wraps off-screen. Pin it to
+        // the visible width and let it grow to the full used height; the scroll
+        // view alone is capped at 132.
+        let docHeight = max(inputTextView.frame.height, line)
+        if abs(inputTextView.frame.width - width) > 0.5 ||
+            abs(inputTextView.frame.height - docHeight) > 0.5 {
+            inputTextView.frame = NSRect(x: 0, y: 0, width: width, height: docHeight)
+        }
         if abs(container.containerSize.width - width) > 0.5 {
             container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
         }
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container).height
-        let line = inputTextView.font?.boundingRectForFont.height ?? 17
-        let target = min(max(used + 4, line), 132)
+        let full = max(used + 4, line)
+        if abs(inputTextView.frame.height - full) > 0.5 {
+            inputTextView.frame = NSRect(x: 0, y: 0, width: width, height: full)
+        }
+        let target = min(full, 132)
+        if ProcessInfo.processInfo.environment["NOTIONALIA_TRACE"] != nil {
+            Log.write("composer: content=\(inputScroll.contentSize.width)x\(inputScroll.contentSize.height) container=\(container.containerSize.width) textWidth=\(inputTextView.frame.width) docWidth=\(inputScroll.documentView?.frame.width ?? 0) used=\(used) line=\(line) target=\(target) current=\(inputTextHeight.constant)")
+        }
         guard abs(inputTextHeight.constant - target) > 0.5 else { return }
         inputTextHeight.constant = target
         inputScroll.hasVerticalScroller = used + 4 > 132
@@ -1434,12 +1454,20 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     func showHistory(_ records: [PanelSessionRecord], currentID: String?) {
         closeHistory()
         closeContextPopover()
-        // Group by page title, group order by most recent activity.
+        // Group by page title, group order by most recent activity. The
+        // session's LLM name is the row label; the page name stays the header,
+        // so both are visible. Records from before session naming have
+        // `title == pageTitle` and keep the preview as the row label.
+        func pageLabel(_ record: PanelSessionRecord) -> String {
+            let page = record.pageTitle ?? record.title
+            return page.isEmpty ? L10n.t("history.untitled") : page
+        }
         var order: [String] = []
         var grouped: [String: [PanelSessionRecord]] = [:]
         for record in records {
-            if grouped[record.title] == nil { order.append(record.title) }
-            grouped[record.title, default: []].append(record)
+            let key = pageLabel(record)
+            if grouped[key] == nil { order.append(key) }
+            grouped[key, default: []].append(record)
         }
         let groupedRecords = order.flatMap { grouped[$0] ?? [] }
         historyRecords = groupedRecords
@@ -1458,8 +1486,9 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         } else {
             var lastGroupTitle: String?
             for (index, record) in groupedRecords.enumerated() {
-                if record.title != lastGroupTitle {
-                    let header = NSTextField(labelWithString: record.title)
+                let pageName = pageLabel(record)
+                if pageName != lastGroupTitle {
+                    let header = NSTextField(labelWithString: pageName)
                     header.font = .systemFont(ofSize: 10.5, weight: .medium)
                     header.textColor = DesignTokens.textTertiary
                     header.lineBreakMode = .byTruncatingTail
@@ -1467,14 +1496,22 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                     header.widthAnchor.constraint(equalToConstant: 272).isActive = true
                     header.heightAnchor.constraint(equalToConstant: 22).isActive = true
                     rows.append(header)
-                    lastGroupTitle = record.title
+                    lastGroupTitle = pageName
                     groupCount += 1
                 }
                 let isCurrent = record.id == currentID
                 let row = NSView()
                 row.translatesAutoresizingMaskIntoConstraints = false
 
-                let label = (record.preview?.isEmpty == false ? record.preview! : L10n.t("history.untitled"))
+                let label: String
+                if record.title != pageName, !record.title.isEmpty {
+                    // OpenCode's LLM title wins once the session is renamed.
+                    label = record.title
+                } else if let preview = record.preview, !preview.isEmpty {
+                    label = preview
+                } else {
+                    label = L10n.t("history.untitled")
+                }
                 let title = NSTextField(labelWithString: (isCurrent ? "● " : "") + label)
                 title.font = .systemFont(ofSize: 12.5, weight: isCurrent ? .semibold : .regular)
                 title.textColor = isCurrent ? DesignTokens.accent : DesignTokens.textPrimary
@@ -1600,9 +1637,29 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
 
 
+    /// Self-check hooks: type into the composer without a window server.
+    func setInputTextForSelfCheck(_ text: String) {
+        inputTextView.string = text
+        previousInputText = text
+        updateInputAppearance()
+    }
+
+    var inputHeightForSelfCheck: CGFloat { inputTextHeight.constant }
+
     var isInputFocused: Bool {
         guard let responder = window?.firstResponder else { return false }
         return responder === inputTextView
+    }
+
+    /// Headless composer geometry (`--self-check`). A text view wider than the
+    /// clip view wraps off-screen; a text view pinned at its one-line height
+    /// clips wrapped text even when the box grows.
+    var composerGeometry: (boxWidth: CGFloat, boxHeight: CGFloat, docWidth: CGFloat, docHeight: CGFloat, used: CGFloat) {
+        let used = inputTextView.textContainer.flatMap {
+            inputTextView.layoutManager?.usedRect(for: $0).height
+        } ?? 0
+        return (inputScroll.contentSize.width, inputScroll.frame.height,
+                inputTextView.frame.width, inputTextView.frame.height, used)
     }
 
     /// True while an IME candidate window is composing text. Esc must cancel

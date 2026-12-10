@@ -209,6 +209,8 @@ public struct ChatEvent: Sendable, Equatable {
     public let messageID: String?
     public let delta: String?
     public let text: String?
+    /// New session title from `session.renamed` (OpenCode's LLM summary).
+    public let title: String?
     public let agent: String?
     public let model: ModelRef?
     public let tokens: TokenUsage?
@@ -233,9 +235,11 @@ public struct ChatEvent: Sendable, Equatable {
     public var isUsage: Bool { type == "session.usage.updated" }
     public var isPermissionAsked: Bool { type == "permission.asked" }
     public var isPermissionRejected: Bool { type == "permission.rejected" }
+    public var isRenamed: Bool { type == "session.renamed" }
 
     public init(type: String, sessionID: String?, messageID: String? = nil,
-                delta: String? = nil, text: String? = nil, agent: String? = nil,
+                delta: String? = nil, text: String? = nil, title: String? = nil,
+                agent: String? = nil,
                 model: ModelRef? = nil, tokens: TokenUsage? = nil, cost: Double? = nil,
                 tool: String? = nil, permissionID: String? = nil,
                 permissionAction: String? = nil, permissionRejected: Bool? = nil,
@@ -246,6 +250,7 @@ public struct ChatEvent: Sendable, Equatable {
         self.messageID = messageID
         self.delta = delta
         self.text = text
+        self.title = title
         self.agent = agent
         self.model = model
         self.tokens = tokens
@@ -320,6 +325,7 @@ public struct ChatEvent: Sendable, Equatable {
             messageID: payload["assistantMessageID"] as? String ?? payload["messageID"] as? String,
             delta: payload["delta"] as? String,
             text: payload["text"] as? String,
+            title: payload["title"] as? String,
             agent: payload["agent"] as? String,
             model: model,
             tokens: tokens,
@@ -412,8 +418,12 @@ public final class OpenCodeClient: @unchecked Sendable {
     }
 
     @discardableResult
-    public func createSession(directory: String, title: String, agent: String? = nil) async throws -> String {
-        var body: [String: Any] = ["title": title, "location": ["directory": directory]]
+    /// Pass `title: nil` to let OpenCode summarise a title from the first
+    /// prompt. A preset title is kept verbatim and suppresses that summary.
+    public func createSession(directory: String, title: String? = nil,
+                              agent: String? = nil) async throws -> String {
+        var body: [String: Any] = ["location": ["directory": directory]]
+        if let title, !title.isEmpty { body["title"] = title }
         if let agent { body["agent"] = agent }
         let data = try await send("POST", "/api/session", body: body)
         guard let id = (try envelope(data)["data"] as? [String: Any])?["id"] as? String else {

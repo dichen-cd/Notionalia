@@ -25,9 +25,6 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var pinned: Bool
     private var readOnly = true
     private var userHidden = false
-    /// Set when the user switches away while typing in the input. The panel
-    /// stays for that switch, and the exception ends when Notion returns.
-    private var focusException = false
     private var overlay = false
 
     private var memoryKey: String?
@@ -274,7 +271,6 @@ final class PanelController: NSObject, NSWindowDelegate {
             return
         }
         userHidden = false
-        focusException = false
         attachObserver()
         applyPlacement(force: true)
         window.alphaValue = overlay ? 0.97 : 1
@@ -361,11 +357,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func notionActivated() {
-        Log.write("activate: Notion visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) exception=\(focusException) hidden=\(userHidden) appActive=\(NSApp.isActive)")
+        Log.write("activate: Notion visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) hidden=\(userHidden) appActive=\(NSApp.isActive)")
         guard !userHidden else { return }
-        // Coming back to Notion ends the "still typing" exception: the next
-        // switch to another app hides the panel again.
-        focusException = false
         if !window.isVisible {
             show(focusInput: false)
         } else if root.isInputFocused, !window.isKeyWindow {
@@ -376,7 +369,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func otherAppActivated(bundleID: String?) {
-        Log.write("activate: \(bundleID ?? "nil") visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) exception=\(focusException) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
+        Log.write("activate: \(bundleID ?? "nil") visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
         guard bundleID != Bundle.main.bundleIdentifier else { return }
         let decision = VisibilityPolicy.onOtherAppActivated(
             pinned: pinned,
@@ -387,10 +380,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         case .stayHidden, .stayPinned:
             return
         case .stayTyping:
-            focusException = true
             Log.write("panel: typing in the input; staying visible for this switch")
         case .hide:
-            focusException = false
             hide(userInitiated: false)
         }
     }
@@ -400,6 +391,52 @@ final class PanelController: NSObject, NSWindowDelegate {
         observer?.stop()
         observer = nil
         if window.isVisible { hide(userInitiated: false) }
+    }
+
+    /// Headless composer check (`sidecar --self-check`): the text must wrap
+    /// inside the box, grow it to 132pt, and keep scrolling past the cap.
+    func selfCheckComposer() {
+        for n in [10, 40, 80, 120, 200, 320] {
+            root.setInputTextForSelfCheck(String(repeating: "word ", count: n / 5))
+            window.contentView?.layoutSubtreeIfNeeded()
+            root.layoutSubtreeIfNeeded()
+            print("  composer debug chars=\(n) h=\(Int(root.inputHeightForSelfCheck))")
+        }
+        root.setInputTextForSelfCheck("")
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        let base = root.inputHeightForSelfCheck
+        root.setInputTextForSelfCheck("Qwen系列的模型，包括qwen3.8-next和最新的qwen4-35B，设计之初的目标就是为了个人用户在设备本地部署。对于本地部署来说，SSD offloading， 各种精度的量化这些几乎都是必做的。对于把目标设为让个人用户自己部署的千问团队来说，他们为什么不自己下场做模型量化和offloading，反而是让社区来做这件事？")
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        print("composer self-check: cjk=\(Int(root.inputHeightForSelfCheck))")
+        root.setInputTextForSelfCheck(String(repeating: "A long prompt line ", count: 30))
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        let grown = root.inputHeightForSelfCheck
+        print("composer self-check: base=\(Int(base)) grown=\(Int(grown))")
+        root.setInputTextForSelfCheck(String(repeating: "line\n", count: 40))
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        let capped = root.inputHeightForSelfCheck
+        print("composer self-check: capped=\(Int(capped))")
+        let geometry = root.composerGeometry
+        print("composer self-check: box=\(Int(geometry.boxWidth))x\(Int(geometry.boxHeight)) doc=\(Int(geometry.docWidth))x\(Int(geometry.docHeight)) used=\(Int(geometry.used))")
+        root.setInputTextForSelfCheck("")
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        if grown <= base + 1 { exit(8) }
+        if capped > 132.5 { exit(9) }
+        // A text view wider than the clip view wraps off-screen and the caret
+        // scrolls the line into an empty region.
+        if abs(geometry.docWidth - geometry.boxWidth) > 1 { exit(10) }
+        // Wrapped text must fit inside the document view; a document view
+        // pinned at the 132pt box height clips every line past the cap.
+        if geometry.docHeight + 1 < geometry.used { exit(11) }
+        // Past the cap the box stops growing, but the document must keep
+        // growing so the scroller can reach the overflow.
+        if geometry.used > geometry.boxHeight + 1,
+           geometry.docHeight <= geometry.boxHeight + 1 { exit(12) }
     }
 
     /// Headless layout smoke test (`sidecar --self-check`): builds the panel,
@@ -512,6 +549,25 @@ final class PanelController: NSObject, NSWindowDelegate {
         applyPlacement(force: false)
         updateTitleIfNeeded()
         updateTrustBanner()
+        enforceVisibility()
+    }
+
+    /// Belt and braces for the fade-out. App-activation notifications are the
+    /// primary signal, but they only arrive on a *change* of frontmost app:
+    /// click inside the app that is already frontmost and nothing is posted.
+    /// The panel would then stay on screen with its one-switch typing
+    /// exception. Checking the real frontmost app on every follow tick (and
+    /// requiring that the panel is not key, so a hotkey-opened panel over
+    /// Chrome is not dismissed) makes the fade unconditional.
+    private func enforceVisibility() {
+        guard window.isVisible, !pinned, !userHidden, !window.isKeyWindow else { return }
+        // A popover (history, context, model picker) takes key from the panel
+        // while it is open. Do not treat that as "the user left".
+        guard !NSApp.windows.contains(where: { $0 !== window && $0.isVisible }) else { return }
+        guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
+        guard front != NotionTracker.bundleID, front != Bundle.main.bundleIdentifier else { return }
+        Log.write("panel: frontmost is \(front); hiding without an activation notification")
+        hide(userInitiated: false)
     }
 
     private func scheduleReposition() {
@@ -745,10 +801,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        // Any explicit focus means the panel should stay until dismissed, and
-        // any typing exception is moot while the panel is the key window.
+        // Any explicit focus means the panel should stay until dismissed.
         userHidden = false
-        focusException = false
         Log.write("panel: became key appActive=\(NSApp.isActive)")
     }
 
@@ -773,12 +827,20 @@ extension PanelController {
     private func wireChat() {
         chat.onSessionCreated = { [weak self] id, title, agent in
             guard let self else { return }
+            // `title` is the page-name fallback; OpenCode replaces it with an
+            // LLM summary through `session.renamed` after the first prompt.
             self.registry.upsert(PanelSessionRecord(
-                id: id, title: title, pageID: self.lastPageID, agent: agent,
+                id: id, title: title, pageTitle: self.lastPageTitle ?? title,
+                pageID: self.lastPageID, agent: agent,
                 model: self.root.selectedModel?.display, updated: Date().timeIntervalSince1970,
                 injected: false, compacted: false, preview: nil,
                 modelID: nil, modelProvider: nil))
             if let page = self.lastPageID { self.pageSessionIDs[page] = id }
+        }
+        chat.onSessionRenamed = { [weak self] id, title in
+            guard let self else { return }
+            self.registry.update(id: id) { $0.title = title }
+            Log.write("history: session \(id) title -> \(title)")
         }
         chat.onAssistantStart = { [weak self] in
             self?.root.beginAssistantMessage()
@@ -1017,9 +1079,13 @@ extension PanelController {
                 }
                 if let id = self.chat.sessionID {
                     if let page = snapshot.pageID { self.pageSessionIDs[page] = id }
+                    // Keep a title the server already renamed (the event can
+                    // beat this bookkeeping step) and stay on the page label.
+                    let existing = self.registry.record(id: id)
                     self.registry.upsert(PanelSessionRecord(
                         id: id,
-                        title: title,
+                        title: existing?.title ?? title,
+                        pageTitle: existing?.pageTitle ?? self.lastPageTitle ?? title,
                         pageID: snapshot.pageID,
                         agent: agent,
                         model: self.root.selectedModel?.display,

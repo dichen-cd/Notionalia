@@ -325,6 +325,11 @@ let askJSON = #"{"type":"permission.asked","data":{"sessionID":"ses_1","id":"per
 equal("permission id", decode(askJSON)?.permissionID, "per_1")
 equal("permission action", decode(askJSON)?.permissionAction, "notion_notion-update-page")
 
+let renamedJSON = #"{"type":"session.renamed","data":{"sessionID":"ses_1","title":"Local-first writing tools"}}"#
+equal("rename session", decode(renamedJSON)?.sessionID, "ses_1")
+equal("rename title", decode(renamedJSON)?.title, "Local-first writing tools")
+check("rename flagged", decode(renamedJSON)?.isRenamed == true)
+
 let failedJSON = #"{"type":"session.execution.failed","data":{"sessionID":"ses_1","error":{"type":"provider.free-limit","message":"Free usage limit reached.","status":429,"retryAfterMs":72390000}}}"#
 if let event = decode(failedJSON) {
     equal("error type", event.errorType, "provider.free-limit")
