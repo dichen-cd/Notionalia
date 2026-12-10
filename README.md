@@ -108,8 +108,10 @@ different binary path from the development build, so it needs its own grant.
 
 Notionalia is a menu bar app (`LSUIElement`): it has no Dock icon. After launch,
 its N mark appears in the menu bar. Its menu contains **Show Panel**, **Pin**,
-**Settings…**, **Accessibility**, **Config** and **Quit Notionalia**. The first
-launch also opens Settings with a short welcome.
+**Settings…**, **Accessibility**, **Config**, **Diagnostics…** and the current
+version (for example `Version 0.1.1 (2)`), followed by **Quit Notionalia**. The
+same version line sits at the bottom of the settings window. The first launch
+also opens Settings with a short welcome.
 
 If the panel is hidden, use the hotkey (⌥Space by default), the menu bar **Show
 Panel**, or launch Notionalia again from Spotlight/Applications. The panel's ×

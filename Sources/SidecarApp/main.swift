@@ -88,6 +88,8 @@ MainActor.assumeIsolated {
         let savedText = L10n.t("settings.saved")
         print("settings self-check: \(settings.statusText == savedText ? "save ok" : "unexpected: \(settings.statusText)")")
         if settings.statusText != savedText { exit(7) }
+        print("version self-check: \(AppVersion.display) · \(settings.versionText)")
+        if AppVersion.display.isEmpty || !settings.versionText.contains(AppVersion.display) { exit(14) }
         try? FileManager.default.removeItem(at: temporary)
         exit(0)
     }

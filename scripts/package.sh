@@ -13,6 +13,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$RES"
 cp "$BIN" "$APP/Contents/MacOS/notionalia"
 
+VERSION=$(sed -n 's/.*static let version = "\([^"]*\)".*/\1/p' Sources/SidecarCore/SidecarCore.swift)
+BUILD=$(sed -n 's/.*static let build = "\([^"]*\)".*/\1/p' Sources/SidecarCore/SidecarCore.swift)
+if [ -z "$VERSION" ] || [ -z "$BUILD" ]; then
+  echo "error: could not read version/build from Sources/SidecarCore/SidecarCore.swift" >&2
+  exit 1
+fi
+
 BUNDLE=".build/release/notionalia_SidecarApp.bundle"
 [ -d "$BUNDLE" ] || BUNDLE=$(ls -d .build/release/*_SidecarApp.bundle 2>/dev/null | head -1)
 if [ -n "${BUNDLE:-}" ]; then
@@ -22,7 +29,7 @@ if [ -n "${BUNDLE:-}" ]; then
   cp -R "$BUNDLE" "$RES/"
 fi
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -34,8 +41,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Notionalia</string>
   <key>CFBundleDisplayName</key><string>Notionalia</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUILD}</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Di Chen. MIT licensed.</string>

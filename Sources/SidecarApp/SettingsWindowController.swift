@@ -12,6 +12,7 @@ final class SettingsWindowController: NSObject {
     private let readOnlyCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let loginCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
+    private let versionLabel = NSTextField(labelWithString: "")
 
     /// Returns an error string, or nil when saved.
     var onSave: ((String, String, String, Bool, Bool) -> String?)?
@@ -41,6 +42,7 @@ final class SettingsWindowController: NSObject {
 
     /// Headless self-check: the text the window is currently showing.
     var statusText: String { statusLabel.stringValue }
+    var versionText: String { versionLabel.stringValue }
 
 
     private func build() {
@@ -71,6 +73,10 @@ final class SettingsWindowController: NSObject {
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
 
+        versionLabel.stringValue = L10n.t("settings.version", AppVersion.display)
+        versionLabel.font = .systemFont(ofSize: 10.5)
+        versionLabel.textColor = DesignTokens.textTertiary
+
         let rows = NSStackView(views: [
             row(label: L10n.t("settings.hotkey"), control: hotkeyField),
             row(label: L10n.t("settings.agent"), control: agentPopup),
@@ -97,7 +103,7 @@ final class SettingsWindowController: NSObject {
         buttons.spacing = 8
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [rows, statusLabel, buttons])
+        let stack = NSStackView(views: [rows, statusLabel, buttons, versionLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14

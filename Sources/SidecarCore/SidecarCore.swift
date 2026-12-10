@@ -1,1 +1,6 @@
-public enum SidecarCore { public static let version = "0.1.0" }
+public enum SidecarCore {
+    /// Single source of truth for the shipped version. `scripts/package.sh`
+    /// parses these two literals when it writes `Info.plist`; keep the format.
+    public static let version = "0.1.1"
+    public static let build = "2"
+}

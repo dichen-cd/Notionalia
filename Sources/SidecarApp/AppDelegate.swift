@@ -174,6 +174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        // Read-only row: the quickest way to answer "which build am I on?".
+        let version = NSMenuItem(title: L10n.t("status.version", AppVersion.display),
+                                 action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
+
         let quit = NSMenuItem(title: L10n.t("status.quit"),
                               action: #selector(quit), keyEquivalent: "q")
         quit.target = self
