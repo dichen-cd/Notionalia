@@ -165,7 +165,8 @@ with **Repair**, which rewrites the file and keeps the old one as
 
 Drag the header to move the panel. Drag either vertical edge to resize it
 between 360 and 720pt; the opposite edge stays anchored. Width and offset are
-remembered per Notion window size.
+remembered per Notion window size, and a long page title truncates instead of
+setting a minimum width.
 
 ### Attach other pages with `@`
 

@@ -116,6 +116,11 @@ final class ResizeHandleView: NSView {
     var minWidth: CGFloat = 360
     var maxWidth: CGFloat = 720
     var onResize: ((CGFloat) -> Void)?
+    /// Fired once on mouse-down and once on mouse-up, so follow placement can
+    /// stand aside for the whole gesture instead of guessing from the button
+    /// state (which can read 0 between events).
+    var onResizeBegan: (() -> Void)?
+    var onResizeEnded: (() -> Void)?
 
     private var startMouse: NSPoint = .zero
     private var startFrame: NSRect = .zero
@@ -138,6 +143,7 @@ final class ResizeHandleView: NSView {
     override func mouseDown(with event: NSEvent) {
         startMouse = NSEvent.mouseLocation
         startFrame = window?.frame ?? .zero
+        onResizeBegan?()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -148,6 +154,10 @@ final class ResizeHandleView: NSView {
                                       edge: edge)
         onResize?(frame.width)
         window.setFrame(frame, display: true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onResizeEnded?()
     }
 
     /// Pure geometry, also exercised by `--self-check`.
@@ -1111,6 +1121,12 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         capsuleButton.toolTip = L10n.t("capsule.tooltip")
         capsuleButton.cell?.lineBreakMode = .byTruncatingTail
         capsuleButton.alignment = .left
+        // The capsule spans the whole width and its title is the page title.
+        // At the default resistance it sets a hard minimum for the panel width
+        // (a long title made the content view 591pt wide inside a 440pt
+        // window), so let it compress and truncate instead.
+        capsuleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        capsuleButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
         capsuleButton.target = self
         capsuleButton.action = #selector(expandTapped)
         capsuleButton.translatesAutoresizingMaskIntoConstraints = false
@@ -1912,6 +1928,20 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         set {
             resizeHandleLeft.onResize = newValue
             resizeHandleRight.onResize = newValue
+        }
+    }
+
+    var onResizeBegan: (() -> Void)? {
+        didSet {
+            resizeHandleLeft.onResizeBegan = onResizeBegan
+            resizeHandleRight.onResizeBegan = onResizeBegan
+        }
+    }
+
+    var onResizeEnded: (() -> Void)? {
+        didSet {
+            resizeHandleLeft.onResizeEnded = onResizeEnded
+            resizeHandleRight.onResizeEnded = onResizeEnded
         }
     }
 

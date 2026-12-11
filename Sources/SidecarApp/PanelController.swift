@@ -18,6 +18,10 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var currentScreen: CGRect = .zero
     private var screenVisibleFrame: CGRect = .zero
     private var isProgrammaticFrame = false
+    /// True from the first mouse-down on a resize strip until the release.
+    /// Follow placement must never run during that window: it re-anchors the
+    /// panel to the Notion edge, which turns every width change into a jump.
+    private var isResizing = false
     private var lastRepositionTime: TimeInterval = 0
     private var lastTitleTime: TimeInterval = 0
 
@@ -95,8 +99,39 @@ final class PanelController: NSObject, NSWindowDelegate {
         root = PanelRootView(config: store.config)
         super.init()
 
-        window.contentView = root
+        // The window owns the width; the panel must fit it.
+        //
+        // With the root view as the content view directly, its own width was a
+        // free variable in Auto Layout. Any full-width control whose intrinsic
+        // width refused to shrink (the hidden collapsed capsule carries the
+        // page title, so a long title meant 575pt + 16pt margins) widened the
+        // content view instead of being compressed. The content then overflowed
+        // the window to the right, which clipped the header and moved the right
+        // resize strip outside the window where it cannot be grabbed. Pinning
+        // the panel to a passive host makes the window width required, so the
+        // labels compress and truncate as they are supposed to.
+        let host = NSView(frame: NSRect(x: 0, y: 0,
+                                        width: initial.width, height: initial.height))
+        host.autoresizingMask = [.width, .height]
+        window.contentView = host
+        root.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            root.topAnchor.constraint(equalTo: host.topAnchor),
+            root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
         window.delegate = self
+        root.onResizeBegan = { [weak self] in self?.isResizing = true }
+        root.onResizeEnded = { [weak self] in
+            guard let self else { return }
+            self.isResizing = false
+            // Persist the frame the user actually ended on. Placement only
+            // recomputes the offset after this, so a resize always lands where
+            // it was dropped instead of snapping back to the old width/anchor.
+            self.recordFrame()
+        }
         root.setResizeLimits(minWidth: store.config.panel.minWidth,
                              maxWidth: store.config.panel.maxWidth)
         root.setReadOnly(readOnly)
@@ -487,6 +522,32 @@ final class PanelController: NSObject, NSWindowDelegate {
         window.contentView?.layoutSubtreeIfNeeded()
         print("panel self-check: collapsed/expanded toggle ok")
 
+        // A long page title, selection and footer must not widen the panel.
+        // The hidden collapsed capsule used to take the page title as its own
+        // title: at 12pt medium a long title measured 575pt and, with the
+        // 8pt margins, forced the content view to 591pt inside a 440pt window.
+        // The right edge (including its resize strip) was then outside the
+        // window, so dragging the right edge did nothing except let follow
+        // placement move the panel. The content view must stay window-width at
+        // every allowed size.
+        root.setPage(title: String(repeating: "How should a panel size itself when the page title is very long? ",
+                                   count: 6), inContext: true)
+        root.setSelection(String(repeating: "A long selection line that must not set a minimum width. ",
+                                 count: 4))
+        root.setFooter(pageID: "42696060-b89b-81a6-9d1c-e85cf358426e",
+                       blockID: "c47e9d02-1a6b-4f58-9e30-7b2d5c8a1f64")
+        var longContentOK = true
+        for width in [360, 440, 720] as [CGFloat] {
+            window.setFrame(NSRect(x: 100, y: 100, width: width, height: 700), display: false)
+            window.contentView?.layoutSubtreeIfNeeded()
+            root.layoutSubtreeIfNeeded()
+            let matches = abs(root.frame.width - window.frame.width) < 0.5
+            if !matches { longContentOK = false }
+            print("  long title width \(Int(width)) -> content \(Int(root.frame.width)) \(matches ? "ok" : "overflows")")
+        }
+        print("panel self-check: long content fits \(longContentOK ? "ok" : "unexpected")")
+        if !longContentOK { exit(18) }
+
         if !report.ambiguous.isEmpty {
             exit(2)
         }
@@ -720,8 +781,10 @@ final class PanelController: NSObject, NSWindowDelegate {
     // MARK: - Placement
 
     private func applyPlacement(force: Bool) {
-        // Never fight the user mid-drag.
-        if !force, NSEvent.pressedMouseButtons != 0 { return }
+        // Never fight the user mid-drag. `pressedMouseButtons` alone is not
+        // enough: a synthetic or slow drag can report 0 between events, and a
+        // placement tick then re-anchors the panel mid-gesture.
+        if !force, isResizing || NSEvent.pressedMouseButtons != 0 { return }
         guard let axFrame = tracker.focusedWindowFrame() else { return }
 
         let notion = PanelPlacement.appKitFrame(fromAX: axFrame, primaryHeight: primaryHeight)
@@ -805,8 +868,15 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private func recordFrame() {
         guard !isProgrammaticFrame, !collapsed else { return }
+        // Size intermediates are skipped: one authoritative record happens
+        // when the resize strip is released.
+        guard !isResizing else { return }
         guard lastNotionRect.width > 0, !screenVisibleFrame.isEmpty,
               let key = memoryKey else { return }
+        // Placement will use `entry.width`, so measure the offset against that
+        // same width. Measuring against the previous width is what let a
+        // rejected width turn into a large bogus offset and a visible jump.
+        entry.width = Double(window.frame.width)
         let geometry = PanelGeometry(width: entry.width,
                                      minWidth: store.config.panel.minWidth,
                                      maxWidth: store.config.panel.maxWidth,
@@ -819,7 +889,6 @@ final class PanelController: NSObject, NSWindowDelegate {
                                             collapsed: false)
         entry.offsetX = Double(window.frame.minX - base.frame.minX)
         entry.offsetY = Double(window.frame.minY - base.frame.minY)
-        entry.width = Double(window.frame.width)
         entry.collapsed = false
         memory.save(entry, for: key)
     }
