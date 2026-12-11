@@ -407,6 +407,7 @@ final class ChatSession {
             toolName = nil
             onToolEnded?()
             if let name {
+                segmentHasContent = true
                 onToolCard?(name, event.type == "session.tool.success" ? "done" : "failed", ms)
             }
 
@@ -527,9 +528,14 @@ final class ChatSession {
         guard streaming else { return }
         streaming = false
         onStreamingChanged?(false)
-        if accumulator.text.isEmpty && !segmentHasContent {
+        switch TurnCompletion.action(hasText: !accumulator.text.isEmpty,
+                                      hasContent: segmentHasContent) {
+        case .discard:
             onAssistantDiscard?()
-        } else if !accumulator.text.isEmpty {
+        case .render:
+            // A stop during thinking/reasoning has no text yet, but the
+            // bubble must still be finalized: the final render removes the
+            // pulsing dots (and keeps any reasoning or tool cards).
             onRender?(accumulator.text, true)
         }
         if let notice { onNotice?(notice) }

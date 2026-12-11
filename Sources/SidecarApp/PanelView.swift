@@ -105,9 +105,14 @@ final class AttachmentChip: NSView {
     @objc private func removeTapped() { onRemove?(id) }
 }
 
-/// Six-point grab strip on the left edge. Dragging changes the width while the
-/// right edge stays anchored to the Notion window.
+/// Grab strip on a vertical window edge. Dragging changes the width while the
+/// opposite edge stays anchored, like a normal window resize. Both edges get
+/// one: the right edge is what people reach for next to the Notion window, and
+/// the left edge keeps working for anyone used to it.
 final class ResizeHandleView: NSView {
+    enum Edge { case left, right }
+
+    let edge: Edge
     var minWidth: CGFloat = 360
     var maxWidth: CGFloat = 720
     var onResize: ((CGFloat) -> Void)?
@@ -115,9 +120,20 @@ final class ResizeHandleView: NSView {
     private var startMouse: NSPoint = .zero
     private var startFrame: NSRect = .zero
 
+    init(edge: Edge) {
+        self.edge = edge
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .resizeLeftRight)
     }
+
+    /// Resizing should work on the first click even when the panel is not the
+    /// key window (Notion may still hold focus).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         startMouse = NSEvent.mouseLocation
@@ -126,14 +142,22 @@ final class ResizeHandleView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let window, startFrame.width > 0 else { return }
-        let dx = NSEvent.mouseLocation.x - startMouse.x
-        let width = min(max(startFrame.width - dx, minWidth), maxWidth)
-        onResize?(width)
-        let frame = NSRect(x: startFrame.maxX - width,
-                           y: startFrame.minY,
-                           width: width,
-                           height: startFrame.height)
+        let frame = Self.resizedFrame(start: startFrame,
+                                      mouseDX: NSEvent.mouseLocation.x - startMouse.x,
+                                      minWidth: minWidth, maxWidth: maxWidth,
+                                      edge: edge)
+        onResize?(frame.width)
         window.setFrame(frame, display: true)
+    }
+
+    /// Pure geometry, also exercised by `--self-check`.
+    static func resizedFrame(start: NSRect, mouseDX dx: CGFloat,
+                             minWidth: CGFloat, maxWidth: CGFloat,
+                             edge: Edge) -> NSRect {
+        let dragged = edge == .left ? start.width - dx : start.width + dx
+        let width = min(max(dragged, minWidth), maxWidth)
+        let x = edge == .left ? start.maxX - width : start.minX
+        return NSRect(x: x, y: start.minY, width: width, height: start.height)
     }
 }
 
@@ -234,7 +258,8 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private enum CapsuleActivity { case idle, thinking, streaming }
     private var capsuleActivity: CapsuleActivity = .idle
 
-    private let resizeHandle = ResizeHandleView()
+    private let resizeHandleLeft = ResizeHandleView(edge: .left)
+    private let resizeHandleRight = ResizeHandleView(edge: .right)
     private var contextHeight: NSLayoutConstraint!
     private var selectionHeight: NSLayoutConstraint!
     private var trustHeight: NSLayoutConstraint!
@@ -1004,6 +1029,11 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustLabel.textColor = .labelColor
         trustLabel.lineBreakMode = .byWordWrapping
         trustLabel.maximumNumberOfLines = 2
+        // The label's one-line intrinsic width is wider than a 440pt panel.
+        // Let it wrap/compress instead of forcing the whole content view
+        // (and the header's close button) past the window edge.
+        trustLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        trustLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         trustLabel.translatesAutoresizingMaskIntoConstraints = false
 
         trustButton.title = L10n.t("onboarding.open_settings")
@@ -1041,6 +1071,8 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardLabel.textColor = .labelColor
         guardLabel.lineBreakMode = .byWordWrapping
         guardLabel.maximumNumberOfLines = 3
+        guardLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        guardLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         guardLabel.translatesAutoresizingMaskIntoConstraints = false
 
         guardButton.title = L10n.t("guard.fix")
@@ -1094,14 +1126,19 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     private func buildResizeHandle() {
-        resizeHandle.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(resizeHandle)
-        NSLayoutConstraint.activate([
-            resizeHandle.leadingAnchor.constraint(equalTo: leadingAnchor),
-            resizeHandle.topAnchor.constraint(equalTo: topAnchor),
-            resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
-            resizeHandle.widthAnchor.constraint(equalToConstant: 6),
-        ])
+        // 8pt is well clear of the header buttons and the send button (both
+        // inset 10pt) but much easier to grab than the old 6pt strip.
+        for (handle, isLeft) in [(resizeHandleLeft, true), (resizeHandleRight, false)] {
+            handle.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(handle)
+            NSLayoutConstraint.activate([
+                handle.topAnchor.constraint(equalTo: topAnchor),
+                handle.bottomAnchor.constraint(equalTo: bottomAnchor),
+                handle.widthAnchor.constraint(equalToConstant: 8),
+                isLeft ? handle.leadingAnchor.constraint(equalTo: leadingAnchor)
+                       : handle.trailingAnchor.constraint(equalTo: trailingAnchor),
+            ])
+        }
     }
 
     // MARK: - Chrome layout
@@ -1409,7 +1446,8 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     func setCollapsed(_ collapsed: Bool) {
         capsuleButton.isHidden = !collapsed
-        resizeHandle.isHidden = collapsed
+        resizeHandleLeft.isHidden = collapsed
+        resizeHandleRight.isHidden = collapsed
         expandedViews.forEach { $0.isHidden = collapsed }
         toolBar.isHidden = collapsed || toolHeight.constant == 0
         permissionBar.isHidden = collapsed || permissionHeight.constant == 0
@@ -1863,13 +1901,18 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     func setResizeLimits(minWidth: CGFloat, maxWidth: CGFloat) {
-        resizeHandle.minWidth = minWidth
-        resizeHandle.maxWidth = maxWidth
+        for handle in [resizeHandleLeft, resizeHandleRight] {
+            handle.minWidth = minWidth
+            handle.maxWidth = maxWidth
+        }
     }
 
     var onResize: ((CGFloat) -> Void)? {
-        get { resizeHandle.onResize }
-        set { resizeHandle.onResize = newValue }
+        get { resizeHandleRight.onResize }
+        set {
+            resizeHandleLeft.onResize = newValue
+            resizeHandleRight.onResize = newValue
+        }
     }
 
     // MARK: - Actions

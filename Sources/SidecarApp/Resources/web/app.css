@@ -172,6 +172,8 @@ html, body {
   background: var(--text-tertiary);
   animation: thinking-pulse 1.1s infinite ease-in-out;
 }
+/* Stop removes the streaming class without necessarily removing the node. */
+.msg.assistant .body:not(.streaming) .thinking { display: none; }
 .thinking span:nth-child(2) { animation-delay: .15s; }
 .thinking span:nth-child(3) { animation-delay: .30s; }
 @keyframes thinking-pulse {

@@ -394,6 +394,16 @@ equal("cleanup keeps registry sessions", cleanup.contains("keep"), false)
 equal("cleanup selects old", cleanup.contains("old"), true)
 equal("cleanup ignores fresh", cleanup.contains("fresh"), false)
 
+print("== turn completion ==")
+equal("empty turn is discarded",
+       TurnCompletion.action(hasText: false, hasContent: false), .discard)
+equal("stopped while reasoning is finalized",
+       TurnCompletion.action(hasText: false, hasContent: true), .render)
+equal("answer text is finalized",
+       TurnCompletion.action(hasText: true, hasContent: false), .render)
+equal("answer plus tools is finalized",
+       TurnCompletion.action(hasText: true, hasContent: true), .render)
+
 print("== attachments ==")
 var attached = PromptContext()
 attached.attachments = [AttachmentContext(title: "Cloudflare", pageID: "pg-2",

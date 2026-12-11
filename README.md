@@ -161,6 +161,12 @@ with **Repair**, which rewrites the file and keeps the old one as
   before Enter sends. **⌘C / ⌘V / ⌘X / ⌘A** work in the composer and in the
   transcript.
 
+### Move and resize
+
+Drag the header to move the panel. Drag either vertical edge to resize it
+between 360 and 720pt; the opposite edge stays anchored. Width and offset are
+remembered per Notion window size.
+
 ### Attach other pages with `@`
 
 Type `@` at the start of a word. Notionalia opens a searchable page picker from

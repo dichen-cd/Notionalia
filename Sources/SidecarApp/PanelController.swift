@@ -447,6 +447,38 @@ final class PanelController: NSObject, NSWindowDelegate {
         window.contentView?.layoutSubtreeIfNeeded()
         let report = root.layoutReport()
         print("panel self-check: subviews=\(report.subviews) ambiguous=\(report.ambiguous.count) size=\(Int(window.frame.width))x\(Int(window.frame.height))")
+        // The content view must match the window. A wider content view (the
+        // hidden guard banner used to do this) clips the header and pushes the
+        // right resize strip outside the window.
+        let contentOK = abs(root.frame.width - window.frame.width) < 0.5
+        print("panel self-check: content width \(contentOK ? "matches" : "overflows") \(Int(root.frame.width))")
+        if !contentOK { exit(17) }
+        // Both vertical edges must be grabbable. The window is borderless and
+        // not movable by background drag, so a missing strip means the user's
+        // drag does nothing.
+        let edgePoints = [NSPoint(x: 3, y: 350),
+                          NSPoint(x: window.frame.width - 4, y: 350)]
+        for point in edgePoints {
+            let isHandle = root.hitTest(point) is ResizeHandleView
+            print("  resize hit \(Int(point.x)) -> \(isHandle ? "handle" : "missing")")
+            if !isHandle { exit(15) }
+        }
+        // A left drag widens with the right edge anchored; a right drag widens
+        // with the left edge anchored; both clamp to the configured limits.
+        let start = NSRect(x: 300, y: 100, width: 440, height: 700)
+        let widenLeft = ResizeHandleView.resizedFrame(
+            start: start, mouseDX: -60, minWidth: 360, maxWidth: 720, edge: .left)
+        let widenRight = ResizeHandleView.resizedFrame(
+            start: start, mouseDX: 60, minWidth: 360, maxWidth: 720, edge: .right)
+        let maxedRight = ResizeHandleView.resizedFrame(
+            start: start, mouseDX: 1000, minWidth: 360, maxWidth: 720, edge: .right)
+        let geometryOK = abs(widenLeft.width - 500) < 0.5
+            && abs(widenLeft.maxX - 740) < 0.5
+            && abs(widenRight.width - 500) < 0.5
+            && abs(widenRight.minX - 300) < 0.5
+            && abs(maxedRight.width - 720) < 0.5
+        print("panel self-check: resize geometry \(geometryOK ? "ok" : "unexpected")")
+        if !geometryOK { exit(16) }
         for name in report.ambiguous { print("  ambiguous: \(name)") }
 
         root.setCollapsed(true)
