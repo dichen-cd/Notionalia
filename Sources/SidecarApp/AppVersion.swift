@@ -21,7 +21,7 @@ enum AppVersion {
         return build
     }
 
-    /// `0.1.1 (2)` in a release bundle, just `0.1.1` from `swift run`.
+    /// `0.1.2 (3)` in a release bundle, just `0.1.2` from `swift run`.
     static var display: String {
         build.map { "\(short) (\($0))" } ?? short
     }
