@@ -105,17 +105,25 @@ final class AttachmentChip: NSView {
     @objc private func removeTapped() { onRemove?(id) }
 }
 
-/// Grab strip on a vertical window edge. Dragging changes the width while the
-/// opposite edge stays anchored, like a normal window resize. Both edges get
-/// one: the right edge is what people reach for next to the Notion window, and
-/// the left edge keeps working for anyone used to it.
+/// Grab strip on a window edge. Dragging changes one dimension while the
+/// opposite edge stays anchored, like a normal window resize. All four edges
+/// get one: left/right change the width, top/bottom the height. The top strip
+/// is inset past the side strips so a corner always resizes the width, which is
+/// the one people reach for next to the Notion window.
 final class ResizeHandleView: NSView {
-    enum Edge { case left, right }
+    enum Edge {
+        case left, right, top, bottom
+
+        var resizesWidth: Bool { self == .left || self == .right }
+    }
 
     let edge: Edge
     var minWidth: CGFloat = 360
     var maxWidth: CGFloat = 720
+    var minHeight: CGFloat = 400
+    var maxHeight: CGFloat = .greatestFiniteMagnitude
     var onResize: ((CGFloat) -> Void)?
+    var onResizeHeight: ((CGFloat) -> Void)?
     /// Fired once on mouse-down and once on mouse-up, so follow placement can
     /// stand aside for the whole gesture instead of guessing from the button
     /// state (which can read 0 between events).
@@ -133,7 +141,7 @@ final class ResizeHandleView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .resizeLeftRight)
+        addCursorRect(bounds, cursor: edge.resizesWidth ? .resizeLeftRight : .resizeUpDown)
     }
 
     /// Resizing should work on the first click even when the panel is not the
@@ -148,11 +156,19 @@ final class ResizeHandleView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let window, startFrame.width > 0 else { return }
+        // Never taller than the screen the panel is on. The window itself does
+        // not refuse an off-screen height, but placement would clamp it on the
+        // next tick, which reads as the panel shrinking after the drop.
+        let screenMax = (window.screen?.visibleFrame.height ?? 2000) - 24
         let frame = Self.resizedFrame(start: startFrame,
                                       mouseDX: NSEvent.mouseLocation.x - startMouse.x,
+                                      mouseDY: NSEvent.mouseLocation.y - startMouse.y,
                                       minWidth: minWidth, maxWidth: maxWidth,
-                                      edge: edge)
-        onResize?(frame.width)
+                                      minHeight: minHeight,
+                                      maxHeight: min(maxHeight, max(minHeight, screenMax)),
+                                      edge: edge,
+                                      screenBounds: window.screen?.visibleFrame)
+        if edge.resizesWidth { onResize?(frame.width) } else { onResizeHeight?(frame.height) }
         window.setFrame(frame, display: true)
     }
 
@@ -160,14 +176,31 @@ final class ResizeHandleView: NSView {
         onResizeEnded?()
     }
 
-    /// Pure geometry, also exercised by `--self-check`.
-    static func resizedFrame(start: NSRect, mouseDX dx: CGFloat,
+    /// Pure geometry, also exercised by `--self-check`. AppKit y grows upward:
+    /// dragging the top edge up or the bottom edge down makes the panel taller.
+    /// The moving edge stops at `screenBounds` instead of running off-screen
+    /// and being snapped back by placement on release.
+    static func resizedFrame(start: NSRect, mouseDX dx: CGFloat, mouseDY dy: CGFloat,
                              minWidth: CGFloat, maxWidth: CGFloat,
-                             edge: Edge) -> NSRect {
-        let dragged = edge == .left ? start.width - dx : start.width + dx
-        let width = min(max(dragged, minWidth), maxWidth)
-        let x = edge == .left ? start.maxX - width : start.minX
-        return NSRect(x: x, y: start.minY, width: width, height: start.height)
+                             minHeight: CGFloat, maxHeight: CGFloat,
+                             edge: Edge, screenBounds: NSRect? = nil) -> NSRect {
+        switch edge {
+        case .left, .right:
+            let dragged = edge == .left ? start.width - dx : start.width + dx
+            let width = min(max(dragged, minWidth), maxWidth)
+            let x = edge == .left ? start.maxX - width : start.minX
+            return NSRect(x: x, y: start.minY, width: width, height: start.height)
+        case .top:
+            var top = start.maxY + dy
+            if let bounds = screenBounds { top = min(top, bounds.maxY) }
+            let height = min(max(top - start.minY, minHeight), maxHeight)
+            return NSRect(x: start.minX, y: start.minY, width: start.width, height: height)
+        case .bottom:
+            var bottom = start.minY + dy
+            if let bounds = screenBounds { bottom = max(bottom, bounds.minY) }
+            let height = min(max(start.maxY - bottom, minHeight), maxHeight)
+            return NSRect(x: start.minX, y: start.maxY - height, width: start.width, height: height)
+        }
     }
 }
 
@@ -268,8 +301,10 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private enum CapsuleActivity { case idle, thinking, streaming }
     private var capsuleActivity: CapsuleActivity = .idle
 
-    private let resizeHandleLeft = ResizeHandleView(edge: .left)
-    private let resizeHandleRight = ResizeHandleView(edge: .right)
+    private let resizeHandles = [ResizeHandleView(edge: .left),
+                                 ResizeHandleView(edge: .right),
+                                 ResizeHandleView(edge: .top),
+                                 ResizeHandleView(edge: .bottom)]
     private var contextHeight: NSLayoutConstraint!
     private var selectionHeight: NSLayoutConstraint!
     private var trustHeight: NSLayoutConstraint!
@@ -301,7 +336,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         buildTrustBar()
         buildGuardBar()
         buildCapsule()
-        buildResizeHandle()
+        buildResizeHandles()
         layoutChrome()
 
         setReadOnly(true)
@@ -1141,19 +1176,35 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         capsuleButton.isHidden = true
     }
 
-    private func buildResizeHandle() {
+    private func buildResizeHandles() {
         // 8pt is well clear of the header buttons and the send button (both
-        // inset 10pt) but much easier to grab than the old 6pt strip.
-        for (handle, isLeft) in [(resizeHandleLeft, true), (resizeHandleRight, false)] {
+        // inset 10pt) but much easier to grab than the old 6pt strip. The
+        // horizontal strips stop at the vertical ones so the corners have a
+        // single owner.
+        let strip: CGFloat = 8
+        for handle in resizeHandles {
             handle.translatesAutoresizingMaskIntoConstraints = false
             addSubview(handle)
-            NSLayoutConstraint.activate([
-                handle.topAnchor.constraint(equalTo: topAnchor),
-                handle.bottomAnchor.constraint(equalTo: bottomAnchor),
-                handle.widthAnchor.constraint(equalToConstant: 8),
-                isLeft ? handle.leadingAnchor.constraint(equalTo: leadingAnchor)
-                       : handle.trailingAnchor.constraint(equalTo: trailingAnchor),
-            ])
+            switch handle.edge {
+            case .left, .right:
+                NSLayoutConstraint.activate([
+                    handle.topAnchor.constraint(equalTo: topAnchor),
+                    handle.bottomAnchor.constraint(equalTo: bottomAnchor),
+                    handle.widthAnchor.constraint(equalToConstant: strip),
+                    handle.edge == .left
+                        ? handle.leadingAnchor.constraint(equalTo: leadingAnchor)
+                        : handle.trailingAnchor.constraint(equalTo: trailingAnchor),
+                ])
+            case .top, .bottom:
+                NSLayoutConstraint.activate([
+                    handle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: strip),
+                    handle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -strip),
+                    handle.heightAnchor.constraint(equalToConstant: strip),
+                    handle.edge == .top
+                        ? handle.topAnchor.constraint(equalTo: topAnchor)
+                        : handle.bottomAnchor.constraint(equalTo: bottomAnchor),
+                ])
+            }
         }
     }
 
@@ -1462,8 +1513,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     func setCollapsed(_ collapsed: Bool) {
         capsuleButton.isHidden = !collapsed
-        resizeHandleLeft.isHidden = collapsed
-        resizeHandleRight.isHidden = collapsed
+        for handle in resizeHandles { handle.isHidden = collapsed }
         expandedViews.forEach { $0.isHidden = collapsed }
         toolBar.isHidden = collapsed || toolHeight.constant == 0
         permissionBar.isHidden = collapsed || permissionHeight.constant == 0
@@ -1916,33 +1966,38 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         footerButton.title = "\(L10n.t("footer.page")): \(page)   \(L10n.t("footer.block")): \(block)"
     }
 
-    func setResizeLimits(minWidth: CGFloat, maxWidth: CGFloat) {
-        for handle in [resizeHandleLeft, resizeHandleRight] {
+    func setResizeLimits(minWidth: CGFloat, maxWidth: CGFloat, minHeight: CGFloat) {
+        for handle in resizeHandles {
             handle.minWidth = minWidth
             handle.maxWidth = maxWidth
+            handle.minHeight = minHeight
         }
     }
 
     var onResize: ((CGFloat) -> Void)? {
-        get { resizeHandleRight.onResize }
+        get { resizeHandles.first { $0.edge.resizesWidth }?.onResize }
         set {
-            resizeHandleLeft.onResize = newValue
-            resizeHandleRight.onResize = newValue
+            for handle in resizeHandles where handle.edge.resizesWidth {
+                handle.onResize = newValue
+            }
+        }
+    }
+
+    var onResizeHeight: ((CGFloat) -> Void)? {
+        get { resizeHandles.first { !$0.edge.resizesWidth }?.onResizeHeight }
+        set {
+            for handle in resizeHandles where !handle.edge.resizesWidth {
+                handle.onResizeHeight = newValue
+            }
         }
     }
 
     var onResizeBegan: (() -> Void)? {
-        didSet {
-            resizeHandleLeft.onResizeBegan = onResizeBegan
-            resizeHandleRight.onResizeBegan = onResizeBegan
-        }
+        didSet { for handle in resizeHandles { handle.onResizeBegan = onResizeBegan } }
     }
 
     var onResizeEnded: (() -> Void)? {
-        didSet {
-            resizeHandleLeft.onResizeEnded = onResizeEnded
-            resizeHandleRight.onResizeEnded = onResizeEnded
-        }
+        didSet { for handle in resizeHandles { handle.onResizeEnded = onResizeEnded } }
     }
 
     // MARK: - Actions

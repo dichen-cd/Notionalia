@@ -6,6 +6,8 @@ import CoreGraphics
 /// All rectangles use AppKit screen coordinates (origin bottom-left, y up).
 public struct PanelGeometry: Equatable {
     public var width: CGFloat
+    /// A height the user dragged to. `nil` keeps the window-relative ratio.
+    public var height: CGFloat?
     public var minWidth: CGFloat
     public var maxWidth: CGFloat
     public var heightRatio: CGFloat
@@ -13,12 +15,14 @@ public struct PanelGeometry: Equatable {
     public var minHeight: CGFloat
 
     public init(width: CGFloat = 440,
+                height: CGFloat? = nil,
                 minWidth: CGFloat = 360,
                 maxWidth: CGFloat = 720,
                 heightRatio: CGFloat = 0.75,
                 gap: CGFloat = 12,
                 minHeight: CGFloat = 400) {
         self.width = width
+        self.height = height
         self.minWidth = minWidth
         self.maxWidth = maxWidth
         self.heightRatio = heightRatio
@@ -57,7 +61,8 @@ public enum PanelPlacement {
 
         let width = min(max(geometry.width, geometry.minWidth), geometry.maxWidth)
         let maxHeight = max(geometry.minHeight, screen.height - 24)
-        let height = min(max(notion.height * geometry.heightRatio, geometry.minHeight), maxHeight)
+        let requested = geometry.height ?? notion.height * geometry.heightRatio
+        let height = min(max(requested, geometry.minHeight), maxHeight)
 
         // Flush to the right edge, outside the window when the screen allows it.
         let outsideX = notion.maxX + geometry.gap

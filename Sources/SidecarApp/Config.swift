@@ -94,6 +94,7 @@ public struct SidecarConfig: Codable {
         public var width: Double = 440
         public var minWidth: Double = 360
         public var maxWidth: Double = 720
+        public var minHeight: Double = 400
         public var heightRatio: Double = 0.75
         public var gap: Double = 12
         public var side = "right"
@@ -105,6 +106,7 @@ public struct SidecarConfig: Codable {
             width = c.value(.width, width)
             minWidth = c.value(.minWidth, minWidth)
             maxWidth = c.value(.maxWidth, maxWidth)
+            minHeight = c.value(.minHeight, minHeight)
             heightRatio = c.value(.heightRatio, heightRatio)
             gap = c.value(.gap, gap)
             side = c.value(.side, side)
@@ -113,7 +115,7 @@ public struct SidecarConfig: Codable {
 
         public var geometry: PanelGeometry {
             PanelGeometry(width: width, minWidth: minWidth, maxWidth: maxWidth,
-                          heightRatio: heightRatio, gap: gap)
+                          heightRatio: heightRatio, gap: gap, minHeight: minHeight)
         }
     }
 

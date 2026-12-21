@@ -109,7 +109,7 @@ different binary path from the development build, so it needs its own grant.
 Notionalia is a menu bar app (`LSUIElement`): it has no Dock icon. After launch,
 its N mark appears in the menu bar. Its menu contains **Show Panel**, **Pin**,
 **Settings…**, **Accessibility**, **Config**, **Diagnostics…** and the current
-version (for example `Version 0.1.2 (3)`), followed by **Quit Notionalia**. The
+version (for example `Version 0.1.3 (4)`), followed by **Quit Notionalia**. The
 same version line sits at the bottom of the settings window. The first launch
 also opens Settings with a short welcome.
 
@@ -164,9 +164,10 @@ with **Repair**, which rewrites the file and keeps the old one as
 ### Move and resize
 
 Drag the header to move the panel. Drag either vertical edge to resize it
-between 360 and 720pt; the opposite edge stays anchored. Width and offset are
-remembered per Notion window size, and a long page title truncates instead of
-setting a minimum width.
+between 360 and 720pt, or the top/bottom edge to change the height; the
+opposite edge stays anchored. Width, height and offset are remembered per
+Notion window size, and a long page title truncates instead of setting a
+minimum width.
 
 ### Attach other pages with `@`
 
@@ -227,7 +228,8 @@ Config lives at
 |---|---|
 | `hotkey` | Hotkey spec, e.g. `alt+space` |
 | `panel.width` / `minWidth` / `maxWidth` | Panel width and resize limits |
-| `panel.heightRatio` / `gap` | Height relative to Notion, edge gap |
+| `panel.heightRatio` / `minHeight` | Height relative to Notion, height floor |
+| `panel.gap` | Gap between the panel and the Notion window |
 | `panel.pinned` | Start pinned (never auto-hide) |
 | `agent.default` | `plan` or `build` |
 | `session.scope` | `page` or `global` |

@@ -6,13 +6,18 @@ public struct PanelMemoryEntry: Codable, Equatable {
     public var offsetX: Double
     public var offsetY: Double
     public var width: Double
+    /// `nil` keeps the height derived from the Notion window (75% by default).
+    /// Files written before heights were resizable simply omit the key.
+    public var height: Double?
     public var collapsed: Bool
 
     public init(offsetX: Double = 0, offsetY: Double = 0,
-                width: Double = 440, collapsed: Bool = false) {
+                width: Double = 440, height: Double? = nil,
+                collapsed: Bool = false) {
         self.offsetX = offsetX
         self.offsetY = offsetY
         self.width = width
+        self.height = height
         self.collapsed = collapsed
     }
 

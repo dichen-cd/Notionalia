@@ -65,6 +65,25 @@ do {
 }
 
 do {
+    // A height the user dragged to replaces the 75% ratio.
+    var chosen = geometry
+    chosen.height = 520
+    let result = PanelPlacement.placement(notion: CGRect(x: 0, y: 100, width: 1200, height: 800),
+                                          screen: screen, geometry: chosen)
+    close("chosen height is used", result.frame.height, 520)
+    var tiny = chosen
+    tiny.height = 120
+    close("chosen height is clamped up",
+          PanelPlacement.placement(notion: CGRect(x: 0, y: 100, width: 1200, height: 800),
+                                   screen: screen, geometry: tiny).frame.height, 400)
+    var huge = chosen
+    huge.height = 5000
+    close("chosen height is clamped to the screen",
+          PanelPlacement.placement(notion: CGRect(x: 0, y: 100, width: 1200, height: 800),
+                                   screen: screen, geometry: huge).frame.height, screen.height - 24)
+}
+
+do {
     var narrow = geometry
     narrow.width = 120
     let frame = PanelPlacement.placement(notion: CGRect(x: 0, y: 0, width: 900, height: 700),
@@ -137,9 +156,26 @@ do {
     let store = PanelMemoryStore(directory: dir)
     let key = "notion.id:1400x900"
     check("missing entry is nil", store.entry(for: key) == nil)
-    let saved = PanelMemoryEntry(offsetX: -12, offsetY: 30, width: 512, collapsed: true)
+    let saved = PanelMemoryEntry(offsetX: -12, offsetY: 30, width: 512,
+                                 height: 611, collapsed: true)
     store.save(saved, for: key)
     equal("entry survives reload", PanelMemoryStore(directory: dir).entry(for: key), saved)
+}
+
+do {
+    // Files written before the height was resizable have no `height` key; they
+    // must still load, with the ratio-driven height.
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let legacy = #"{"notion.id:1400x900":{"offsetX":0,"offsetY":0,"width":500,"collapsed":false}}"#
+    try? legacy.write(to: dir.appendingPathComponent("panel-memory.json"),
+                      atomically: true, encoding: .utf8)
+    let store = PanelMemoryStore(directory: dir)
+    let entry = store.entry(for: "notion.id:1400x900")
+    equal("legacy width still loads", entry?.width, 500)
+    equal("legacy entry has no height", entry?.height, nil)
 }
 
 // MARK: - Hotkey

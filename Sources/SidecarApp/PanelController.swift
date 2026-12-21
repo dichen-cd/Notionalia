@@ -133,7 +133,8 @@ final class PanelController: NSObject, NSWindowDelegate {
             self.recordFrame()
         }
         root.setResizeLimits(minWidth: store.config.panel.minWidth,
-                             maxWidth: store.config.panel.maxWidth)
+                             maxWidth: store.config.panel.maxWidth,
+                             minHeight: store.config.panel.minHeight)
         root.setReadOnly(readOnly)
         root.setPinned(pinned)
         wireCallbacks()
@@ -242,6 +243,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.onResize = { [weak self] width in
             guard let self else { return }
             entry.width = width
+            if let key = memoryKey { memory.save(entry, for: key) }
+        }
+        root.onResizeHeight = { [weak self] height in
+            guard let self else { return }
+            entry.height = height
             if let key = memoryKey { memory.save(entry, for: key) }
         }
     }
@@ -488,30 +494,66 @@ final class PanelController: NSObject, NSWindowDelegate {
         let contentOK = abs(root.frame.width - window.frame.width) < 0.5
         print("panel self-check: content width \(contentOK ? "matches" : "overflows") \(Int(root.frame.width))")
         if !contentOK { exit(17) }
-        // Both vertical edges must be grabbable. The window is borderless and
-        // not movable by background drag, so a missing strip means the user's
-        // drag does nothing.
-        let edgePoints = [NSPoint(x: 3, y: 350),
-                          NSPoint(x: window.frame.width - 4, y: 350)]
-        for point in edgePoints {
+        // All four edges must be grabbable. The window is borderless and not
+        // movable by background drag, so a missing strip means the user's drag
+        // does nothing.
+        let w = window.frame.width, h = window.frame.height
+        let edgePoints: [(String, NSPoint)] = [
+            ("left", NSPoint(x: 3, y: h / 2)),
+            ("right", NSPoint(x: w - 4, y: h / 2)),
+            ("top", NSPoint(x: w / 2, y: h - 4)),
+            ("bottom", NSPoint(x: w / 2, y: 3)),
+        ]
+        for (name, point) in edgePoints {
             let isHandle = root.hitTest(point) is ResizeHandleView
-            print("  resize hit \(Int(point.x)) -> \(isHandle ? "handle" : "missing")")
+            print("  resize hit \(name) \(Int(point.x)),\(Int(point.y)) -> \(isHandle ? "handle" : "missing")")
             if !isHandle { exit(15) }
         }
         // A left drag widens with the right edge anchored; a right drag widens
-        // with the left edge anchored; both clamp to the configured limits.
+        // with the left edge anchored; the top/bottom drags grow the height
+        // while the opposite edge stays put. All clamp to the limits.
         let start = NSRect(x: 300, y: 100, width: 440, height: 700)
-        let widenLeft = ResizeHandleView.resizedFrame(
-            start: start, mouseDX: -60, minWidth: 360, maxWidth: 720, edge: .left)
-        let widenRight = ResizeHandleView.resizedFrame(
-            start: start, mouseDX: 60, minWidth: 360, maxWidth: 720, edge: .right)
-        let maxedRight = ResizeHandleView.resizedFrame(
-            start: start, mouseDX: 1000, minWidth: 360, maxWidth: 720, edge: .right)
+        let limits = (minW: CGFloat(360), maxW: CGFloat(720), minH: CGFloat(400), maxH: CGFloat(1100))
+        func resized(_ dx: CGFloat, _ dy: CGFloat, _ edge: ResizeHandleView.Edge) -> NSRect {
+            ResizeHandleView.resizedFrame(start: start, mouseDX: dx, mouseDY: dy,
+                                          minWidth: limits.minW, maxWidth: limits.maxW,
+                                          minHeight: limits.minH, maxHeight: limits.maxH,
+                                          edge: edge)
+        }
+        let widenLeft = resized(-60, 0, .left)
+        let widenRight = resized(60, 0, .right)
+        let maxedRight = resized(1000, 0, .right)
+        let tallerTop = resized(0, 60, .top)
+        let shorterTop = resized(0, -60, .top)
+        let tallerBottom = resized(0, -60, .bottom)
+        let minTop = resized(0, -1000, .top)
+        let maxBottom = resized(0, -1000, .bottom)
+        // The moving edge stops at the screen instead of hanging off it.
+        let screen = NSRect(x: 0, y: 100, width: 2560, height: 900)
+        let topAtScreenTop = ResizeHandleView.resizedFrame(
+            start: start, mouseDX: 0, mouseDY: 1000, minWidth: 360, maxWidth: 720,
+            minHeight: 400, maxHeight: 1100, edge: .top, screenBounds: screen)
+        let bottomAtScreenBottom = ResizeHandleView.resizedFrame(
+            start: start, mouseDX: 0, mouseDY: -1000, minWidth: 360, maxWidth: 720,
+            minHeight: 400, maxHeight: 1100, edge: .bottom, screenBounds: screen)
         let geometryOK = abs(widenLeft.width - 500) < 0.5
             && abs(widenLeft.maxX - 740) < 0.5
             && abs(widenRight.width - 500) < 0.5
             && abs(widenRight.minX - 300) < 0.5
             && abs(maxedRight.width - 720) < 0.5
+            && abs(tallerTop.height - 760) < 0.5
+            && abs(tallerTop.minY - 100) < 0.5
+            && abs(shorterTop.height - 640) < 0.5
+            && abs(shorterTop.minY - 100) < 0.5
+            && abs(tallerBottom.height - 760) < 0.5
+            && abs(tallerBottom.maxY - 800) < 0.5
+            && abs(minTop.height - 400) < 0.5
+            && abs(maxBottom.height - 1100) < 0.5
+            && abs(maxBottom.maxY - 800) < 0.5
+            && abs(topAtScreenTop.maxY - 1000) < 0.5
+            && abs(topAtScreenTop.minY - 100) < 0.5
+            && abs(bottomAtScreenBottom.minY - 100) < 0.5
+            && abs(bottomAtScreenBottom.maxY - 800) < 0.5
         print("panel self-check: resize geometry \(geometryOK ? "ok" : "unexpected")")
         if !geometryOK { exit(16) }
         for name in report.ambiguous { print("  ambiguous: \(name)") }
@@ -809,14 +851,10 @@ final class PanelController: NSObject, NSWindowDelegate {
                 collapsed = entry.collapsed
                 root.setCollapsed(collapsed)
             }
-            Log.write("panel: layout bucket \(key) width=\(Int(entry.width)) collapsed=\(collapsed)")
+            Log.write("panel: layout bucket \(key) width=\(Int(entry.width)) height=\(entry.height.map { String(Int($0)) } ?? "ratio") collapsed=\(collapsed)")
         }
 
-        let geometry = PanelGeometry(width: entry.width,
-                                     minWidth: store.config.panel.minWidth,
-                                     maxWidth: store.config.panel.maxWidth,
-                                     heightRatio: store.config.panel.heightRatio,
-                                     gap: store.config.panel.gap)
+        let geometry = currentGeometry()
         let result = PanelPlacement.placement(notion: notion,
                                               screen: screenVisibleFrame,
                                               geometry: geometry,
@@ -866,6 +904,19 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // MARK: - Remembered frame
 
+    /// Placement and `recordFrame` must build the same geometry, otherwise the
+    /// offset is measured against a different height than the one placement
+    /// applies and the panel drifts on every tick.
+    private func currentGeometry() -> PanelGeometry {
+        PanelGeometry(width: entry.width,
+                      height: entry.height.map { CGFloat($0) },
+                      minWidth: store.config.panel.minWidth,
+                      maxWidth: store.config.panel.maxWidth,
+                      heightRatio: store.config.panel.heightRatio,
+                      gap: store.config.panel.gap,
+                      minHeight: store.config.panel.minHeight)
+    }
+
     private func recordFrame() {
         guard !isProgrammaticFrame, !collapsed else { return }
         // Size intermediates are skipped: one authoritative record happens
@@ -877,11 +928,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         // same width. Measuring against the previous width is what let a
         // rejected width turn into a large bogus offset and a visible jump.
         entry.width = Double(window.frame.width)
-        let geometry = PanelGeometry(width: entry.width,
-                                     minWidth: store.config.panel.minWidth,
-                                     maxWidth: store.config.panel.maxWidth,
-                                     heightRatio: store.config.panel.heightRatio,
-                                     gap: store.config.panel.gap)
+        let geometry = currentGeometry()
         let base = PanelPlacement.placement(notion: lastNotionRect,
                                             screen: screenVisibleFrame,
                                             geometry: geometry,
