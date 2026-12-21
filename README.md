@@ -324,8 +324,14 @@ reasoning):
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Bundled third-party assets are covered by their own
-licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc) — MIT-style
+permissive terms for everyone except Anthropic, PBC and its affiliates. Source-available,
+not OSI open source. See [LICENSE](LICENSE) for the full terms (including the
+flow-down and exclusion clauses), or the upstream template at
+[the-shop/mitnc](https://github.com/the-shop/mitnc). Bundled third-party assets
+are covered by their own licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Credits
 
