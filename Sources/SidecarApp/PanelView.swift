@@ -206,7 +206,6 @@ final class ResizeHandleView: NSView {
 
 final class PanelRootView: NSView, NSTextViewDelegate {
     // Callbacks
-    var onToggleLock: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onNewChat: (() -> Void)?
     var onCollapse: (() -> Void)?
@@ -227,9 +226,9 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     var onStop: (() -> Void)?
     var onAgentChange: ((String) -> Void)?
     var onModelChange: ((ModelRef?) -> Void)?
+    var onQuickAction: ((QuickAction) -> Void)?
 
     // Header
-    private let lockButton = NSButton()
     private let agentMenu = FlatMenuButton(identifier: "sidecar.agent")
     private let modelMenu = FlatMenuButton(identifier: "sidecar.model")
     private var modelsByKey: [String: ModelInfo] = [:]
@@ -249,6 +248,8 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private let selectionRow = NSView()
     private let selectionLabel = NSTextField(labelWithString: "")
     private let clearSelectionButton = NSButton()
+    private let selectionActionsStack = NSStackView()
+    private var selectionActionButtons: [(action: QuickAction, button: NSButton)] = []
 
     // Transcript (local web view: markdown + highlight.js + KaTeX)
     private let transcriptWeb = TranscriptWebView()
@@ -264,13 +265,21 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private let attachmentTokens = NSTextField(labelWithString: "")
     private var attachmentHeight: NSLayoutConstraint!
     private var pagePicker: NSPopover?
+    private var quickActionPicker: NSPopover?
     private var previousInputText = ""
     var onMention: (() -> Void)?
+    var onSlashCommand: (() -> Void)?
     var onAttachmentRemove: ((String) -> Void)?
 
     private let permissionBar = NSView()
     private let permissionTitle = NSTextField(labelWithString: "")
     private let permissionTool = NSTextField(labelWithString: "")
+    private let permissionPreviewLabel = NSTextField(wrappingLabelWithString: "")
+    private let permissionPreviewBox = NSView()
+    private let permissionAllowButton = NSButton()
+    private let permissionAlwaysButton = NSButton()
+    private let permissionDenyButton = NSButton()
+    private var permissionIsNotionWrite = false
     private var permissionHeight: NSLayoutConstraint!
     private let inputTextView = GrowingTextView()
     private let inputScroll = NSScrollView()
@@ -339,7 +348,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         buildResizeHandles()
         layoutChrome()
 
-        setReadOnly(true)
         setPinned(config.panel.pinned)
         setAgent(config.agent.default)
         setPage(title: nil, inContext: false)
@@ -377,9 +385,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     // MARK: - Header
 
     private func buildHeader() {
-        configureIconButton(lockButton, symbol: "lock.fill",
-                            tooltip: L10n.t("header.readonly.tooltip"),
-                            identifier: "sidecar.lock", action: #selector(lockTapped))
         configureIconButton(pinButton, symbol: "pin",
                             tooltip: L10n.t("header.pin.off"),
                             identifier: "sidecar.pin", action: #selector(pinTapped))
@@ -394,10 +399,15 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                             identifier: "sidecar.close", action: #selector(closeTapped))
 
         agentMenu.setItems(["plan", "build"])
-        agentMenu.toolTip = L10n.t("header.agent.tooltip")
+        agentMenu.customToolTip = L10n.t("header.agent.plan_tooltip")
         agentMenu.translatesAutoresizingMaskIntoConstraints = false
         agentMenu.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
-        agentMenu.onSelect = { [weak self] _ in self?.onAgentChange?(self?.selectedAgent ?? "plan") }
+        agentMenu.onSelect = { [weak self] _ in
+            guard let self else { return }
+            let agent = self.selectedAgent
+            self.updateAgentAppearance(agent)
+            self.onAgentChange?(agent)
+        }
 
         modelMenu.setItems([L10n.t("model.default")])
         modelMenu.toolTip = L10n.t("header.model.tooltip")
@@ -427,7 +437,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
-        let stack = NSStackView(views: [lockButton, agentMenu, modelMenu, spacer,
+        let stack = NSStackView(views: [agentMenu, modelMenu, spacer,
                                         pinButton, historyButton, newButton, collapseButton, closeButton])
         stack.orientation = .horizontal
         stack.alignment = .centerY
@@ -539,19 +549,47 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         clearSelectionButton.translatesAutoresizingMaskIntoConstraints = false
         clearSelectionButton.setAccessibilityIdentifier("sidecar.selection.clear")
 
-        [icon, selectionLabel, clearSelectionButton].forEach(selectionRow.addSubview)
+        selectionActionsStack.orientation = .horizontal
+        selectionActionsStack.alignment = .centerY
+        selectionActionsStack.spacing = 6
+        selectionActionsStack.translatesAutoresizingMaskIntoConstraints = false
+        for (index, action) in QuickAction.all.filter(\.showInSelectionBar).enumerated() {
+            let pill = NSButton(title: action.title, target: self,
+                                action: #selector(selectionQuickActionTapped(_:)))
+            pill.tag = index
+            pill.bezelStyle = .inline
+            pill.isBordered = false
+            pill.font = .systemFont(ofSize: 10.5, weight: .medium)
+            pill.contentTintColor = action.buildOnly ? .systemOrange : DesignTokens.accent
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = DesignTokens.surface.cgColor
+            pill.layer?.cornerRadius = 5
+            pill.layer?.borderWidth = 0.5
+            pill.layer?.borderColor = DesignTokens.border.cgColor
+            pill.toolTip = action.subtitle
+            pill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            pill.translatesAutoresizingMaskIntoConstraints = false
+            pill.heightAnchor.constraint(equalToConstant: 20).isActive = true
+            selectionActionsStack.addArrangedSubview(pill)
+            selectionActionButtons.append((action, pill))
+        }
+
+        [icon, selectionLabel, clearSelectionButton, selectionActionsStack].forEach(selectionRow.addSubview)
         NSLayoutConstraint.activate([
             icon.widthAnchor.constraint(equalToConstant: 11),
             icon.heightAnchor.constraint(equalToConstant: 11),
             icon.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 12),
-            icon.centerYAnchor.constraint(equalTo: selectionRow.centerYAnchor),
+            icon.topAnchor.constraint(equalTo: selectionRow.topAnchor, constant: 7),
             selectionLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
-            selectionLabel.centerYAnchor.constraint(equalTo: selectionRow.centerYAnchor),
+            selectionLabel.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
             selectionLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearSelectionButton.leadingAnchor, constant: -4),
             clearSelectionButton.trailingAnchor.constraint(equalTo: selectionRow.trailingAnchor, constant: -10),
-            clearSelectionButton.centerYAnchor.constraint(equalTo: selectionRow.centerYAnchor),
+            clearSelectionButton.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
             clearSelectionButton.widthAnchor.constraint(equalToConstant: 16),
             clearSelectionButton.heightAnchor.constraint(equalToConstant: 16),
+            selectionActionsStack.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 12),
+            selectionActionsStack.trailingAnchor.constraint(lessThanOrEqualTo: selectionRow.trailingAnchor, constant: -10),
+            selectionActionsStack.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 5),
         ])
         selectionRow.translatesAutoresizingMaskIntoConstraints = false
         selectionRow.setAccessibilityIdentifier("sidecar.selection")
@@ -740,6 +778,13 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         guard notification.object as? NSTextView === inputTextView else { return }
         let new = inputTextView.string
+        if previousInputText.isEmpty && new == "/" {
+            inputTextView.string = ""
+            previousInputText = ""
+            updateInputAppearance()
+            onSlashCommand?()
+            return
+        }
         if let location = mentionInsertion(from: previousInputText, to: new) {
             inputTextView.string = previousInputText
             inputTextView.setSelectedRange(NSRange(location: location, length: 0))
@@ -878,6 +923,29 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         pagePicker = popover
     }
 
+    func showQuickActionPicker(onQuery: @escaping (String) -> [QuickAction],
+                               onPick: @escaping (QuickAction) -> Void) {
+        quickActionPicker?.performClose(nil)
+        let controller = QuickActionPickerViewController()
+        controller.onQuery = onQuery
+        controller.onPick = { [weak self] action in
+            self?.quickActionPicker?.performClose(nil)
+            self?.quickActionPicker = nil
+            onPick(action)
+        }
+        controller.onCancel = { [weak self] in
+            self?.quickActionPicker?.performClose(nil)
+            self?.quickActionPicker = nil
+        }
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: inputTextView.bounds, of: inputTextView,
+                     preferredEdge: .maxY)
+        quickActionPicker = popover
+    }
+
 
     // MARK: - Tool activity
 
@@ -953,10 +1021,12 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         permissionTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         permissionTitle.textColor = DesignTokens.textPrimary
         permissionTitle.lineBreakMode = .byTruncatingTail
+        permissionTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         permissionTool.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         permissionTool.textColor = DesignTokens.textSecondary
         permissionTool.lineBreakMode = .byTruncatingTail
+        permissionTool.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let labels = NSStackView(views: [permissionTitle, permissionTool])
         labels.orientation = .vertical
@@ -964,46 +1034,75 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         labels.spacing = 1
         labels.translatesAutoresizingMaskIntoConstraints = false
 
-        let allow = NSButton(title: L10n.t("permission.allow"), target: self,
-                             action: #selector(permissionAllowTapped))
-        let always = NSButton(title: L10n.t("permission.always"), target: self,
-                              action: #selector(permissionAlwaysTapped))
-        let deny = NSButton(title: L10n.t("permission.deny"), target: self,
-                            action: #selector(permissionDenyTapped))
-        for button in [allow, always, deny] {
+        permissionAllowButton.title = L10n.t("permission.allow")
+        permissionAllowButton.target = self
+        permissionAllowButton.action = #selector(permissionAllowTapped)
+        permissionAlwaysButton.title = L10n.t("permission.always")
+        permissionAlwaysButton.target = self
+        permissionAlwaysButton.action = #selector(permissionAlwaysTapped)
+        permissionDenyButton.title = L10n.t("permission.deny")
+        permissionDenyButton.target = self
+        permissionDenyButton.action = #selector(permissionDenyTapped)
+        for button in [permissionAllowButton, permissionAlwaysButton, permissionDenyButton] {
             button.bezelStyle = .inline
             button.isBordered = false
             button.font = .systemFont(ofSize: 11, weight: .medium)
             button.translatesAutoresizingMaskIntoConstraints = false
         }
-        allow.contentTintColor = DesignTokens.accent
-        always.contentTintColor = DesignTokens.textSecondary
-        deny.contentTintColor = DesignTokens.danger
-        allow.setAccessibilityIdentifier("sidecar.permission.allow")
-        always.setAccessibilityIdentifier("sidecar.permission.always")
-        deny.setAccessibilityIdentifier("sidecar.permission.deny")
+        permissionAllowButton.contentTintColor = DesignTokens.accent
+        permissionAlwaysButton.contentTintColor = DesignTokens.textSecondary
+        permissionDenyButton.contentTintColor = DesignTokens.danger
+        permissionAllowButton.setAccessibilityIdentifier("sidecar.permission.allow")
+        permissionAlwaysButton.setAccessibilityIdentifier("sidecar.permission.always")
+        permissionDenyButton.setAccessibilityIdentifier("sidecar.permission.deny")
 
-        let buttons = NSStackView(views: [allow, always, deny])
+        let buttons = NSStackView(views: [permissionAllowButton, permissionAlwaysButton, permissionDenyButton])
         buttons.orientation = .horizontal
         buttons.spacing = 10
         buttons.alignment = .centerY
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        [topLine, icon, labels, buttons].forEach(permissionBar.addSubview)
+        permissionPreviewBox.wantsLayer = true
+        permissionPreviewBox.layer?.backgroundColor = DesignTokens.background.cgColor
+        permissionPreviewBox.layer?.cornerRadius = 6
+        permissionPreviewBox.layer?.borderWidth = 0.5
+        permissionPreviewBox.layer?.borderColor = DesignTokens.border.cgColor
+        permissionPreviewBox.isHidden = true
+        permissionPreviewBox.translatesAutoresizingMaskIntoConstraints = false
+
+        permissionPreviewLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        permissionPreviewLabel.textColor = DesignTokens.textSecondary
+        permissionPreviewLabel.maximumNumberOfLines = 8
+        permissionPreviewLabel.lineBreakMode = .byTruncatingTail
+        permissionPreviewLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        permissionPreviewLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        permissionPreviewLabel.translatesAutoresizingMaskIntoConstraints = false
+        permissionPreviewBox.addSubview(permissionPreviewLabel)
+        NSLayoutConstraint.activate([
+            permissionPreviewLabel.leadingAnchor.constraint(equalTo: permissionPreviewBox.leadingAnchor, constant: 8),
+            permissionPreviewLabel.trailingAnchor.constraint(equalTo: permissionPreviewBox.trailingAnchor, constant: -8),
+            permissionPreviewLabel.topAnchor.constraint(equalTo: permissionPreviewBox.topAnchor, constant: 6),
+            permissionPreviewLabel.bottomAnchor.constraint(equalTo: permissionPreviewBox.bottomAnchor, constant: -6),
+        ])
+
+        [topLine, icon, labels, buttons, permissionPreviewBox].forEach(permissionBar.addSubview)
         NSLayoutConstraint.activate([
             topLine.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor),
             topLine.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor),
             topLine.topAnchor.constraint(equalTo: permissionBar.topAnchor),
             topLine.heightAnchor.constraint(equalToConstant: 1),
             icon.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 14),
-            icon.centerYAnchor.constraint(equalTo: permissionBar.centerYAnchor),
+            icon.topAnchor.constraint(equalTo: permissionBar.topAnchor, constant: 14),
             icon.widthAnchor.constraint(equalToConstant: 16),
             icon.heightAnchor.constraint(equalToConstant: 16),
             labels.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            labels.centerYAnchor.constraint(equalTo: permissionBar.centerYAnchor),
+            labels.topAnchor.constraint(equalTo: permissionBar.topAnchor, constant: 8),
             labels.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -10),
             buttons.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -14),
-            buttons.centerYAnchor.constraint(equalTo: permissionBar.centerYAnchor),
+            buttons.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            permissionPreviewBox.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 14),
+            permissionPreviewBox.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -14),
+            permissionPreviewBox.topAnchor.constraint(equalTo: labels.bottomAnchor, constant: 8),
         ])
         addSubview(permissionBar)
         expandedViews.append(permissionBar)
@@ -1011,23 +1110,63 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         permissionHeight.isActive = true
     }
 
-    func showPermission(action: String) {
-        permissionTool.stringValue = L10n.t("permission.tool", action)
-        permissionHeight.constant = 54
+    func showPermission(action: String, preview: WritePreview? = nil) {
+        let isWrite = preview?.isNotionWrite == true
+        permissionIsNotionWrite = isWrite
+        permissionTitle.stringValue = isWrite
+            ? L10n.t("permission.write_title")
+            : L10n.t("permission.title")
+        permissionTool.stringValue = preview?.headline ?? L10n.t("permission.tool", action)
+        permissionAllowButton.title = isWrite ? L10n.t("permission.apply") : L10n.t("permission.allow")
+        permissionAlwaysButton.title = isWrite ? L10n.t("permission.allow_session") : L10n.t("permission.always")
+        permissionDenyButton.title = isWrite ? L10n.t("permission.reject") : L10n.t("permission.deny")
+
+        let lines = preview?.detailLines ?? []
+        if lines.isEmpty {
+            permissionPreviewBox.isHidden = true
+            permissionPreviewLabel.stringValue = ""
+            permissionHeight.constant = 52
+        } else {
+            permissionPreviewLabel.attributedStringValue = Self.formatDiffPreview(lines)
+            permissionPreviewBox.isHidden = false
+            let shown = min(lines.count, 8)
+            permissionHeight.constant = CGFloat(66 + shown * 15)
+        }
         permissionBar.isHidden = false
-        Log.write("permission: card shown for \(action)")
+        Log.write("permission: card shown for \(action) (previewLines=\(lines.count))")
+    }
+
+    private static func formatDiffPreview(_ lines: [String]) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        for (i, line) in lines.prefix(8).enumerated() {
+            let color: NSColor
+            if line.hasPrefix("+ ") {
+                color = DesignTokens.success
+            } else if line.hasPrefix("- ") {
+                color = DesignTokens.danger
+            } else {
+                color = DesignTokens.textSecondary
+            }
+            let suffix = i + 1 < min(lines.count, 8) ? "\n" : ""
+            out.append(NSAttributedString(string: line + suffix, attributes: [
+                .font: font,
+                .foregroundColor: color,
+            ]))
+        }
+        return out
     }
 
     func hidePermission() {
         permissionHeight.constant = 0
         permissionBar.isHidden = true
+        permissionPreviewBox.isHidden = true
     }
 
-
-
-
     @objc private func permissionAllowTapped() { replyPermission("once") }
-    @objc private func permissionAlwaysTapped() { replyPermission("always") }
+    @objc private func permissionAlwaysTapped() {
+        replyPermission(permissionIsNotionWrite ? "session" : "always")
+    }
     @objc private func permissionDenyTapped() { replyPermission("reject") }
 
     private func replyPermission(_ decision: String) {
@@ -1270,13 +1409,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     // MARK: - Public state
 
-    func setReadOnly(_ readOnly: Bool) {
-        lockButton.image = NSImage(systemSymbolName: readOnly ? "lock.fill" : "pencil",
-                                   accessibilityDescription: nil)
-        lockButton.toolTip = L10n.t(readOnly ? "header.readonly.tooltip" : "header.write.tooltip")
-        lockButton.contentTintColor = readOnly ? .secondaryLabelColor : .systemOrange
-    }
-
     func setPinned(_ pinned: Bool) {
         pinButton.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin",
                                   accessibilityDescription: nil)
@@ -1286,6 +1418,16 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     func setAgent(_ agent: String) {
         agentMenu.select(title: agent)
+        updateAgentAppearance(agentMenu.selectedTitle ?? agent)
+    }
+
+    private func updateAgentAppearance(_ agent: String) {
+        let isBuild = agent == "build"
+        agentMenu.contentTintColor = isBuild ? .systemOrange : DesignTokens.textSecondary
+        agentMenu.customToolTip = L10n.t(isBuild ? "header.agent.build_tooltip" : "header.agent.plan_tooltip")
+        for pair in selectionActionButtons where pair.action.buildOnly {
+            pair.button.isHidden = !isBuild
+        }
     }
 
     var selectedAgent: String {
@@ -1497,7 +1639,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         } else {
             selectionLabel.stringValue = trimmed.replacingOccurrences(of: "\n", with: " ")
             selectionRow.isHidden = false
-            selectionHeight.constant = 26
+            selectionHeight.constant = 52
         }
     }
 
@@ -2002,9 +2144,12 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     // MARK: - Actions
 
-    @objc private func lockTapped() { onToggleLock?() }
     @objc private func pinTapped() { onTogglePin?() }
     @objc private func newTapped() { onNewChat?() }
+    @objc private func selectionQuickActionTapped(_ sender: NSButton) {
+        guard selectionActionButtons.indices.contains(sender.tag) else { return }
+        onQuickAction?(selectionActionButtons[sender.tag].action)
+    }
     @objc private func collapseTapped() { onCollapse?() }
     @objc private func closeTapped() { onClose?() }
     @objc private func expandTapped() { onExpand?() }

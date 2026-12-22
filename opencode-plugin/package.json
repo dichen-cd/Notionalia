@@ -1,0 +1,14 @@
+{
+  "name": "notionalia-pages",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./tui": "./tui.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.0.14"
+  }
+}

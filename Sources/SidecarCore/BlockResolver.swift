@@ -173,6 +173,7 @@ public enum BlockResolver {
         // No raw hit (markup may split the text). Fall back to a full scan but
         // stop as soon as a unique exact match is found.
         if candidateIDs.isEmpty {
+            store.ensureAllBlocksLoaded()
             for block in store.blocks.values {
                 guard block.type != "page" else { continue }
                 let plain = BlockStore.normalizeForMatch(store.plainText(of: block))

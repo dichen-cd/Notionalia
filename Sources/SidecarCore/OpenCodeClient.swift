@@ -218,6 +218,7 @@ public struct ChatEvent: Sendable, Equatable {
     public let tool: String?
     public let permissionID: String?
     public let permissionAction: String?
+    public let permissionPreview: WritePreview?
     public let permissionRejected: Bool?
     public let errorType: String?
     public let errorMessage: String?
@@ -242,7 +243,8 @@ public struct ChatEvent: Sendable, Equatable {
                 agent: String? = nil,
                 model: ModelRef? = nil, tokens: TokenUsage? = nil, cost: Double? = nil,
                 tool: String? = nil, permissionID: String? = nil,
-                permissionAction: String? = nil, permissionRejected: Bool? = nil,
+                permissionAction: String? = nil, permissionPreview: WritePreview? = nil,
+                permissionRejected: Bool? = nil,
                 errorType: String? = nil, errorMessage: String? = nil,
                 errorStatus: Int? = nil, errorRetryAfterMs: Int? = nil) {
         self.type = type
@@ -258,6 +260,7 @@ public struct ChatEvent: Sendable, Equatable {
         self.tool = tool
         self.permissionID = permissionID
         self.permissionAction = permissionAction
+        self.permissionPreview = permissionPreview
         self.permissionRejected = permissionRejected
         self.errorType = errorType
         self.errorMessage = errorMessage
@@ -288,10 +291,19 @@ public struct ChatEvent: Sendable, Equatable {
 
         var permissionID: String?
         var permissionAction: String?
+        var permissionPreview: WritePreview?
         var permissionRejected: Bool?
         if type == "permission.asked" {
             permissionID = payload["id"] as? String
             permissionAction = payload["action"] as? String
+            let metadata = payload["metadata"] as? [String: Any]
+            let input = (metadata?["input"] as? [String: Any])
+                ?? (payload["input"] as? [String: Any])
+                ?? (metadata?["args"] as? [String: Any])
+                ?? metadata
+            if let action = permissionAction {
+                permissionPreview = WritePreviewFormatter.format(action: action, input: input)
+            }
         } else if type == "permission.rejected" {
             permissionID = payload["requestID"] as? String
             permissionRejected = true
@@ -333,6 +345,7 @@ public struct ChatEvent: Sendable, Equatable {
             tool: tool,
             permissionID: permissionID,
             permissionAction: permissionAction,
+            permissionPreview: permissionPreview,
             permissionRejected: permissionRejected,
             errorType: errorType,
             errorMessage: errorMessage,

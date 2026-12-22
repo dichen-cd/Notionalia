@@ -82,9 +82,8 @@ MainActor.assumeIsolated {
         // Saving without changing anything must report success; a nil result
         // from onSave is the success path, not an error.
         let settings = SettingsWindowController(store: store)
-        settings.onSave = { _, _, _, _, _ in nil }
-        settings.saveForSelfCheck(hotkey: "alt+space", agent: "build", scope: "page",
-                           readOnly: true, login: false)
+        settings.onSave = { _, _, _, _ in nil }
+        settings.saveForSelfCheck(hotkey: "alt+space", agent: "build", scope: "page", login: false)
         let savedText = L10n.t("settings.saved")
         print("settings self-check: \(settings.statusText == savedText ? "save ok" : "unexpected: \(settings.statusText)")")
         if settings.statusText != savedText { exit(7) }

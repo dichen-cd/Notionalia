@@ -13,6 +13,7 @@ final class NotionContext {
         var collectionID: String?
         var title: String?
         var document: String?
+        var database: String?
         var outline: String?
         var truncated: Bool
         var lastEdited: Double?
@@ -176,7 +177,7 @@ final class NotionContext {
         guard let store else {
             let parsedURL = windowURL.flatMap(VirtualState.parseURL)
             return Snapshot(pageID: parsedURL?.pageID, collectionID: nil,
-                            title: fallbackTitle, document: nil, outline: nil,
+                            title: fallbackTitle, document: nil, database: nil, outline: nil,
                             truncated: false, lastEdited: nil,
                             selection: selection.map { SelectionContext(text: $0) },
                             blockID: parsedURL?.blockID,
@@ -193,6 +194,7 @@ final class NotionContext {
         let schemaMismatch = store.schemaVersion != expected
         let isCollection = identity.collectionID != nil
         var document: String?
+        var database: String?
         var outline: String?
         var truncated = false
         var lastEdited: Double?
@@ -202,6 +204,12 @@ final class NotionContext {
             document = rendered.markdown.isEmpty ? nil : rendered.markdown
             truncated = rendered.truncated
             lastEdited = store.block(pageID)?.lastEdited
+        } else if let collID = identity.collectionID, !schemaMismatch {
+            let dbSnap = store.databaseSnapshot(collectionID: collID,
+                                                limit: 40,
+                                                maxChars: min(maxDocumentChars, 16_000))
+            database = dbSnap?.markdown
+            lastEdited = dbSnap?.rows.first?.lastEdited
         }
 
         var selectionContext: SelectionContext?
@@ -232,6 +240,7 @@ final class NotionContext {
                         collectionID: identity.collectionID,
                         title: identity.title ?? fallbackTitle,
                         document: document,
+                        database: database,
                         outline: outline,
                         truncated: truncated,
                         lastEdited: lastEdited,

@@ -6,12 +6,16 @@ cd "$(dirname "$0")/.."
 
 swift build -c release
 BIN=".build/release/notionalia"
+PROBE_BIN=".build/release/notionalia-probe"
 APP="dist/Notionalia.app"
 RES="$APP/Contents/Resources"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$RES"
 cp "$BIN" "$APP/Contents/MacOS/notionalia"
+if [ -x "$PROBE_BIN" ]; then
+  cp "$PROBE_BIN" "$APP/Contents/MacOS/notionalia-probe"
+fi
 
 VERSION=$(sed -n 's/.*static let version = "\([^"]*\)".*/\1/p' Sources/SidecarCore/SidecarCore.swift)
 BUILD=$(sed -n 's/.*static let build = "\([^"]*\)".*/\1/p' Sources/SidecarCore/SidecarCore.swift)

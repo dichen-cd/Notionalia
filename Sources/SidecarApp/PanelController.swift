@@ -27,7 +27,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private var collapsed = false
     private var pinned: Bool
-    private var readOnly = true
+    private var readOnly: Bool { root.selectedAgent == "plan" }
     private var userHidden = false
     private var overlay = false
 
@@ -45,6 +45,10 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var suppressedPages = Set<String>()
     /// One-shot switch for the very next message (the chip toggle).
     private var injectionOptOut = false
+    /// Armed by manual Re-inject to force full `[document]` even on long pages.
+    private var forceFullDocumentNextTurn = false
+    /// Raw AX viewport last sent per page/view ID so unchanged viewports are never repeated.
+    private var lastSentViewportByPage: [String: String] = [:]
     private var turnCount = 0
     private var injectionRecords: [String: InjectionRecord] = [:]
 
@@ -98,7 +102,6 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         memory = PanelMemoryStore(directory: store.directory)
         pinned = store.config.panel.pinned
-        readOnly = store.config.write.defaultMode != "write"
         entry = PanelMemoryEntry(width: store.config.panel.width)
 
         let initial = NSRect(x: 0, y: 0, width: store.config.panel.width, height: 600)
@@ -142,11 +145,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.setResizeLimits(minWidth: store.config.panel.minWidth,
                              maxWidth: store.config.panel.maxWidth,
                              minHeight: store.config.panel.minHeight)
-        root.setReadOnly(readOnly)
         root.setPinned(pinned)
+        let initialAgent = store.config.agent.default == "build" ? "build" : "plan"
+        root.setAgent(initialAgent)
         wireCallbacks()
         wireChat()
-        chat.isReadOnly = readOnly
+        chat.isReadOnly = (initialAgent == "plan")
         chat.mcpServer = store.config.mcpServer
         wireGuard()
         notion.warmUp()
@@ -164,13 +168,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     // MARK: - Wiring
 
     private func wireCallbacks() {
-        root.onToggleLock = { [weak self] in
-            guard let self else { return }
-            readOnly.toggle()
-            chat.setReadOnly(readOnly)
-            if readOnly { chat.rejectPendingPermission() }
-            root.setReadOnly(readOnly)
-            Log.write("panel: mode = \(readOnly ? "read-only" : "write")")
+        root.onAgentChange = { [weak self] agent in
+            self?.applyAgentMode(agent)
         }
         root.onTogglePin = { [weak self] in self?.togglePin() }
         root.onNewChat = { [weak self] in
@@ -225,6 +224,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.onMention = { [weak self] in
             self?.showPagePicker()
         }
+        root.onSlashCommand = { [weak self] in
+            self?.showQuickActionPicker()
+        }
+        root.onQuickAction = { [weak self] action in
+            self?.runQuickAction(action)
+        }
         root.onAttachmentRemove = { [weak self] id in
             self?.removeAttachment(id)
         }
@@ -240,16 +245,18 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         root.onReinject = { [weak self] in
             guard let self else { return }
-            if let pageID = self.lastPageID {
-                self.injectedPages.removeValue(forKey: pageID)
-                self.compactedPages.remove(pageID)
-                self.suppressedPages.remove(pageID)
-                self.injectionRecords.removeValue(forKey: pageID)
+            if let keyID = self.lastPageID ?? self.lastCollectionID {
+                self.injectedPages.removeValue(forKey: keyID)
+                self.compactedPages.remove(keyID)
+                self.suppressedPages.remove(keyID)
+                self.injectionRecords.removeValue(forKey: keyID)
+                self.lastSentViewportByPage.removeValue(forKey: keyID)
             }
             self.injectionOptOut = false
+            self.forceFullDocumentNextTurn = true
             self.root.setContextState(.willInject)
             self.root.appendAssistantNotice(L10n.t("context.will_reinject"))
-            Log.write("context: manual re-inject armed for \(self.lastPageID ?? "nil")")
+            Log.write("context: manual re-inject armed for \(self.lastPageID ?? self.lastCollectionID ?? "nil")")
         }
         root.onResize = { [weak self] width in
             guard let self else { return }
@@ -280,7 +287,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         compactedPages.removeAll()
         suppressedPages.removeAll()
         injectionRecords.removeAll()
+        lastSentViewportByPage.removeAll()
         injectionOptOut = false
+        forceFullDocumentNextTurn = false
         turnCount = 0
         warnedTitles.removeAll()
         pendingSelection = nil
@@ -615,6 +624,11 @@ final class PanelController: NSObject, NSWindowDelegate {
                                  count: 4))
         root.setFooter(pageID: "42696060-b89b-81a6-9d1c-e85cf358426e",
                        blockID: "c47e9d02-1a6b-4f58-9e30-7b2d5c8a1f64")
+        root.showPermission(action: "notion-update-page",
+                            preview: WritePreview(headline: "Update page · 42696060 (update_content)",
+                                                  detailLines: ["- Old line that is fairly long to verify wrapping and compression inside 360pt width",
+                                                                "+ New line with replacement content for the Notion block"],
+                                                  isNotionWrite: true))
         var longContentOK = true
         for width in [360, 440, 720] as [CGFloat] {
             window.setFrame(NSRect(x: 100, y: 100, width: width, height: 700), display: false)
@@ -624,6 +638,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             if !matches { longContentOK = false }
             print("  long title width \(Int(width)) -> content \(Int(root.frame.width)) \(matches ? "ok" : "overflows")")
         }
+        root.hidePermission()
         print("panel self-check: long content fits \(longContentOK ? "ok" : "unexpected")")
         if !longContentOK { exit(18) }
 
@@ -869,17 +884,17 @@ final class PanelController: NSObject, NSWindowDelegate {
         case .inContext, .compacted, .suppressed:
             break
         case .willInject, .notInContext:
-            guard let pageID = summary.pageID, !summary.isCollection else {
+            guard let keyID = footerID else {
                 root.setContextState(.notInContext)
                 break
             }
-            // Coming back to a page that this session already carries must not
-            // look like a fresh injection (and must not re-send the document).
-            if injectionOptOut || suppressedPages.contains(pageID) {
+            // Coming back to a page or database that this session already carries
+            // must not look like a fresh injection (and must not re-send it).
+            if injectionOptOut || suppressedPages.contains(keyID) {
                 root.setContextState(.suppressed)
-            } else if let injectedAt = injectedPages[pageID],
+            } else if let injectedAt = injectedPages[keyID],
                       !(summary.lastEdited.map { $0 > injectedAt + 0.5 } ?? false) {
-                root.setContextState(compactedPages.contains(pageID) ? .compacted : .inContext)
+                root.setContextState(compactedPages.contains(keyID) ? .compacted : .inContext)
             } else {
                 root.setContextState(.willInject)
             }
@@ -1106,7 +1121,9 @@ extension PanelController {
             self?.root.setStreaming(streaming)
         }
         chat.onAgentModel = { [weak self] agent, modelText in
-            self?.root.setAgent(agent)
+            guard let self else { return }
+            self.root.setAgent(agent)
+            self.chat.isReadOnly = (agent == "plan")
             // `modelText` is the display form; the full ref comes from the
             // session's event model below.
         }
@@ -1137,7 +1154,7 @@ extension PanelController {
             } else if !self.window.isVisible {
                 self.show(focusInput: false)
             }
-            self.root.showPermission(action: request.action)
+            self.root.showPermission(action: request.action, preview: request.preview)
             Log.write("permission: asked for \(request.action)")
         }
         chat.onPermissionResolved = { [weak self] in
@@ -1241,23 +1258,35 @@ extension PanelController {
         root.setFooter(pageID: effectiveID, blockID: snapshot.blockID)
         let turn = turnCount + 1
 
-        // Injection state machine (plan §5.6): first turn for a page, a newer
-        // `lastEdited`, or a manual Re-inject. The chip can veto the automatic
-        // decision for the pending message; a declined page stays declined for
-        // this session until the user arms it again.
-        let declined = injectionOptOut || (snapshot.pageID.map { suppressedPages.contains($0) } ?? false)
-        var includeDocument = false
-        var pageUpdated = false
-        if !declined, !snapshot.isCollection, let pageID = snapshot.pageID {
-            let injectedAt = injectedPages[pageID]
-            let edited = snapshot.lastEdited
-            if injectedAt == nil {
-                includeDocument = true
-            } else if let edited, let injectedAt, edited > injectedAt + 0.5 {
-                includeDocument = true
-                pageUpdated = true
-            }
-        }
+        // Context deduplication + lazy long-page policy:
+        // - Short/medium pages (<= inlineDocChars) inline `[document]` on turn 1 and
+        //   omit redundant `[viewport]` when covered; follow-up turns omit `[outline]`
+        //   and unchanged `[viewport]`.
+        // - Long pages (> inlineDocChars) send `[outline]` + compact `[viewport]` on
+        //   turn 1 and let the agent fetch full text via `notionalia_read_page` on demand
+        //   (unless the user explicitly clicked Re-inject).
+        let declined = injectionOptOut || (effectiveID.map { suppressedPages.contains($0) } ?? false)
+        let viewKey = effectiveID ?? "__no_page__"
+        let decision = ContextBudget.decide(
+            isCollection: snapshot.isCollection,
+            document: snapshot.document,
+            documentTruncated: snapshot.truncated,
+            database: snapshot.database,
+            outline: snapshot.outline,
+            viewport: viewport,
+            lastEdited: snapshot.lastEdited,
+            previousInjectedEditedAt: effectiveID.flatMap { injectedPages[$0] },
+            lastSentViewport: lastSentViewportByPage[viewKey],
+            declined: declined,
+            forceFullDocument: forceFullDocumentNextTurn,
+            inlineDocChars: store.config.context.inlineDocChars
+        )
+        let includeDocument = decision.includeDocument
+        let includeDatabase = decision.includeDatabase
+        let includeOutline = decision.includeOutline
+        let sentViewport = decision.includeViewport
+            ? ContextBudget.clippedViewport(viewport, maxChars: decision.viewportMaxChars)
+            : nil
         if declined {
             Log.write("context: user suppressed page text for this message")
         }
@@ -1267,7 +1296,7 @@ extension PanelController {
             root.appendAssistantNotice(L10n.t("notice.schema"))
             Log.write("context: notion.db schema mismatch; document/outline skipped")
         }
-        if snapshot.document == nil && (snapshot.pageID == nil || snapshot.isCollection) {
+        if snapshot.document == nil && snapshot.database == nil && (snapshot.pageID == nil || snapshot.isCollection) {
             // Warn once per view instead of on every turn.
             let key = snapshot.title ?? "\u{0}"
             if warnedTitles.insert(key).inserted {
@@ -1275,7 +1304,7 @@ extension PanelController {
                     : (snapshot.title == nil ? "notice.no_page_context" : "notice.page_not_indexed")
                 root.appendAssistantNotice(L10n.t(messageKey))
             }
-        } else if pageUpdated {
+        } else if decision.isPageUpdated {
             root.appendAssistantNotice(L10n.t("notice.page_updated"))
         }
 
@@ -1288,12 +1317,14 @@ extension PanelController {
                                     collectionID: snapshot.collectionID,
                                     blockID: snapshot.blockID,
                                     lastEdited: snapshot.lastEdited.map { Int($0 / 1000) },
-                                    outline: snapshot.outline,
+                                    outline: includeOutline ? snapshot.outline : nil,
                                     document: includeDocument ? snapshot.document : nil,
-                                    viewport: viewport,
+                                    database: includeDatabase ? snapshot.database : nil,
+                                    viewport: sentViewport,
                                     selection: snapshot.selection,
                                     attachments: attachmentContexts,
-                                    documentIsPartial: snapshot.truncated)
+                                    documentIsPartial: snapshot.truncated,
+                                    omittedLongDocumentChars: decision.omittedLongDocumentChars)
         let prompt = PromptBuilder.build(context: context, userText: text)
         let agent = root.selectedAgent
         let title = snapshot.title ?? "Notionalia"
@@ -1313,23 +1344,32 @@ extension PanelController {
                 try await chat.send(prompt: prompt, agent: agent, model: self.modelOverride, title: title)
                 self.turnCount = turn
                 self.injectionOptOut = false
-                if let pageID = snapshot.pageID, !snapshot.isCollection {
+                self.forceFullDocumentNextTurn = false
+                if sentViewport != nil, let rawViewport = viewport {
+                    self.lastSentViewportByPage[viewKey] = rawViewport
+                }
+                let sentContext = includeDocument || includeDatabase || includeOutline || decision.omittedLongDocumentChars != nil
+                if let keyID = effectiveID {
                     if declined {
-                        self.suppressedPages.insert(pageID)
-                    } else if includeDocument {
-                        self.injectedPages[pageID] = snapshot.lastEdited ?? 0
-                        self.injectionRecords[pageID] = InjectionRecord(
-                            chars: snapshot.document?.count ?? 0,
+                        self.suppressedPages.insert(keyID)
+                    } else if sentContext {
+                        self.injectedPages[keyID] = snapshot.lastEdited ?? 0
+                        let sentChars = (includeDocument ? snapshot.document?.count ?? 0 : 0)
+                            + (includeDatabase ? snapshot.database?.count ?? 0 : 0)
+                            + (includeOutline ? snapshot.outline?.count ?? 0 : 0)
+                            + (sentViewport?.count ?? 0)
+                        self.injectionRecords[keyID] = InjectionRecord(
+                            chars: sentChars,
                             turn: turn,
                             at: Date(),
                             lastEdited: snapshot.lastEdited)
-                        self.compactedPages.remove(pageID)
+                        self.compactedPages.remove(keyID)
                     }
                     if declined {
                         self.root.setContextState(.suppressed)
-                    } else if self.compactedPages.contains(pageID) {
+                    } else if self.compactedPages.contains(keyID) {
                         self.root.setContextState(.compacted)
-                    } else if previousPage != pageID || includeDocument {
+                    } else if previousPage != keyID || sentContext {
                         self.root.setContextState(.inContext)
                     }
                 }
@@ -1346,13 +1386,13 @@ extension PanelController {
                         agent: agent,
                         model: self.root.selectedModel?.display,
                         updated: Date().timeIntervalSince1970,
-                        injected: snapshot.pageID.map { self.injectedPages[$0] != nil } ?? false,
-                        compacted: snapshot.pageID.map { self.compactedPages.contains($0) } ?? false,
+                        injected: effectiveID.map { self.injectedPages[$0] != nil } ?? false,
+                        compacted: effectiveID.map { self.compactedPages.contains($0) } ?? false,
                         preview: text,
                         modelID: (self.modelOverride ?? self.resolvedModel)?.id,
                         modelProvider: (self.modelOverride ?? self.resolvedModel)?.providerID))
                 }
-                Log.write("chat: sent prompt \(prompt.count) chars (pageID=\(snapshot.pageID ?? "nil"), collectionID=\(snapshot.collectionID ?? "nil"), blockID=\(snapshot.blockID ?? "nil"), document=\(includeDocument), outline=\(snapshot.outline?.count ?? 0), viewport=\(viewport?.count ?? 0), edited=\(snapshot.lastEdited.map { Int($0) } ?? 0))")
+                Log.write("chat: sent prompt \(prompt.count) chars (pageID=\(snapshot.pageID ?? "nil"), collectionID=\(snapshot.collectionID ?? "nil"), blockID=\(snapshot.blockID ?? "nil"), doc=\(includeDocument ? (snapshot.document?.count ?? 0) : 0), db=\(includeDatabase ? (snapshot.database?.count ?? 0) : 0), outline=\(includeOutline ? (snapshot.outline?.count ?? 0) : 0), viewport=\(sentViewport?.count ?? 0), lazyChars=\(decision.omittedLongDocumentChars ?? 0))")
             } catch {
                 self.root.appendAssistantNotice(self.message(for: error), error: true, retry: true)
                 self.root.setStreaming(false)
@@ -1446,15 +1486,36 @@ extension PanelController {
         root.setAttachmentTokens(L10n.t("attachments.tokens", text))
     }
 
-    // MARK: - Settings
+    // MARK: - Quick actions
 
-    func applySettings(agent: String, readOnly: Bool) {
+    private func showQuickActionPicker() {
+        let isBuild = root.selectedAgent == "build"
+        root.showQuickActionPicker(
+            onQuery: { query in QuickAction.matching(query, isBuildMode: isBuild) },
+            onPick: { [weak self] action in self?.runQuickAction(action) }
+        )
+    }
+
+    private func runQuickAction(_ action: QuickAction) {
+        guard !chat.streaming else { return }
+        let hasSelection = !(pendingSelection?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let prompt = action.buildPrompt(hasSelection: hasSelection, isBuildMode: root.selectedAgent == "build")
+        Log.write("quick: \(action.command) hasSelection=\(hasSelection) agent=\(root.selectedAgent)")
+        send(prompt)
+    }
+
+    // MARK: - Settings & mode
+
+    private func applyAgentMode(_ agent: String) {
+        let isPlan = agent == "plan"
+        chat.setReadOnly(isPlan)
+        if isPlan { chat.rejectPendingPermission() }
+        Log.write("panel: mode = \(agent) (\(isPlan ? "read-only" : "read & write"))")
+    }
+
+    func applySettings(agent: String) {
         root.setAgent(agent)
-        if self.readOnly != readOnly {
-            self.readOnly = readOnly
-            chat.setReadOnly(readOnly)
-            root.setReadOnly(readOnly)
-        }
+        applyAgentMode(agent)
     }
 
     // MARK: - Session cleanup
@@ -1524,9 +1585,7 @@ extension PanelController {
             // Title-only change: keep the transcript, refresh the bar.
             if let pageID {
                 root.setFooter(pageID: pageID, blockID: activeBlockID)
-                if isCollection {
-                    root.setContextState(.notInContext)
-                } else if suppressedPages.contains(pageID) {
+                if suppressedPages.contains(pageID) {
                     root.setContextState(.suppressed)
                 } else if compactedPages.contains(pageID) {
                     root.setContextState(.compacted)
@@ -1542,6 +1601,8 @@ extension PanelController {
         pageSwitchTask?.cancel()
         chat.reset()
         activePageID = pageID
+        lastSentViewportByPage.removeAll()
+        forceFullDocumentNextTurn = false
         attachments.removeAll()
         root.clearAttachments()
         pendingSelection = nil
@@ -1559,7 +1620,7 @@ extension PanelController {
         root.setFooter(pageID: pageID, blockID: activeBlockID)
         guard let sessionID = pageSessionIDs[pageID], let record = registry.record(id: sessionID) else {
             root.clearTranscript()
-            root.setContextState(isCollection ? .notInContext : .willInject)
+            root.setContextState(.willInject)
             Log.write("page: \(pageID) has no session yet")
             return
         }
@@ -1580,6 +1641,7 @@ extension PanelController {
                 guard !Task.isCancelled, self.activePageID == pageID else { return }
                 self.chat.adopt(sessionID: sessionID)
                 self.root.setAgent(record.agent)
+                self.chat.setReadOnly(record.agent == "plan")
                 if let modelID = record.modelID, let provider = record.modelProvider,
                    self.root.applyModel(ModelRef(id: modelID, providerID: provider)) {
                     self.modelOverride = ModelRef(id: modelID, providerID: provider)
@@ -1609,12 +1671,15 @@ extension PanelController {
                 self.lastUserText = nil
                 self.attachments.removeAll()
                 self.root.clearAttachments()
+                self.lastSentViewportByPage.removeAll()
+                self.forceFullDocumentNextTurn = false
                 self.pageSwitchTask?.cancel()
                 self.activePageID = record.pageID
                 self.lastPageID = record.pageID
                 if let page = record.pageID { self.pageSessionIDs[page] = id }
                 self.chat.adopt(sessionID: id)
                 self.root.setAgent(record.agent)
+                self.chat.setReadOnly(record.agent == "plan")
                 if let modelID = record.modelID, let provider = record.modelProvider,
                    self.root.applyModel(ModelRef(id: modelID, providerID: provider)) {
                     self.modelOverride = ModelRef(id: modelID, providerID: provider)
@@ -1705,7 +1770,9 @@ extension PanelController {
         compactedPages.removeAll()
         suppressedPages.removeAll()
         injectionRecords.removeAll()
+        lastSentViewportByPage.removeAll()
         injectionOptOut = false
+        forceFullDocumentNextTurn = false
         turnCount = 0
         root.appendAssistantNotice(L10n.t("context.new_session_started"))
         root.setContextState(lastPageTitle == nil ? .notInContext : .willInject)

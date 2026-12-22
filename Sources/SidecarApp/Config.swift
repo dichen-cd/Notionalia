@@ -121,12 +121,17 @@ public struct SidecarConfig: Codable {
 
     public struct Context: Codable {
         public var maxDocChars = 60000
-        public var viewportChars = 8000
+        /// Pages up to this size inline `[document]` on turn 1; longer pages
+        /// send `[outline]` + compact `[viewport]` and rely on `notionalia_read_page`
+        /// on demand (or explicit Re-inject).
+        public var inlineDocChars = ContextBudget.defaultInlineDocChars
+        public var viewportChars = 4000
         public init() {}
         public init(from decoder: Decoder) throws {
             self.init()
             let c = try decoder.container(keyedBy: CodingKeys.self)
             maxDocChars = c.value(.maxDocChars, maxDocChars)
+            inlineDocChars = c.value(.inlineDocChars, inlineDocChars)
             viewportChars = c.value(.viewportChars, viewportChars)
         }
     }

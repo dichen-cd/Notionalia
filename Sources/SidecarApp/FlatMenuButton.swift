@@ -21,6 +21,10 @@ final class FlatMenuButton: NSButton {
     private var selectedKey: String?
     private var defaultTitle = ""
     private var pickerPopover: NSPopover?
+    /// Optional explicit tooltip that `applyTitle()` will not overwrite.
+    var customToolTip: String? {
+        didSet { if let customToolTip { toolTip = customToolTip } }
+    }
     /// Model menus use a searchable popover; small menus (agent) keep NSMenu.
     var usesSearchPicker = false
 
@@ -111,10 +115,10 @@ final class FlatMenuButton: NSButton {
     private func applyTitle() {
         if !sections.isEmpty {
             title = groupedTitle ?? defaultTitle
-            toolTip = title
+            toolTip = customToolTip ?? title
         } else {
             title = selectedTitle ?? ""
-            toolTip = items.isEmpty ? nil : items.joined(separator: " / ")
+            toolTip = customToolTip ?? (items.isEmpty ? nil : items.joined(separator: " / "))
         }
         needsLayout = true
     }

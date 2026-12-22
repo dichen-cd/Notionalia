@@ -86,18 +86,24 @@ public struct PromptContext: Sendable {
     public var lastEdited: Int?
     public var outline: String?
     public var document: String?
+    public var database: String?
     public var viewport: String?
     public var selection: SelectionContext?
     public var attachments: [AttachmentContext]
     public var documentIsPartial: Bool
+    /// Set when a long page (> inlineDocChars) omits `[document]` on turn 1 so
+    /// the agent knows the page size and to fetch on demand via `notionalia_read_page`.
+    public var omittedLongDocumentChars: Int?
 
     public init(pageTitle: String? = nil, pageID: String? = nil,
                 collectionID: String? = nil, blockID: String? = nil,
                 lastEdited: Int? = nil,
-                outline: String? = nil, document: String? = nil, viewport: String? = nil,
+                outline: String? = nil, document: String? = nil,
+                database: String? = nil, viewport: String? = nil,
                 selection: SelectionContext? = nil,
                 attachments: [AttachmentContext] = [],
-                documentIsPartial: Bool = false) {
+                documentIsPartial: Bool = false,
+                omittedLongDocumentChars: Int? = nil) {
         self.pageTitle = pageTitle
         self.pageID = pageID
         self.collectionID = collectionID
@@ -105,10 +111,12 @@ public struct PromptContext: Sendable {
         self.lastEdited = lastEdited
         self.outline = outline
         self.document = document
+        self.database = database
         self.viewport = viewport
         self.selection = selection
         self.attachments = attachments
         self.documentIsPartial = documentIsPartial
+        self.omittedLongDocumentChars = omittedLongDocumentChars
     }
 }
 
@@ -140,10 +148,13 @@ public enum PromptBuilder {
             page.append("blockID: \(blockID)")
         }
         if let edited = context.lastEdited { page.append("lastEdited: \(edited)") }
-        if context.collectionID != nil {
-            page.append("note: database view; use notion-fetch with pageID or notion-query-data-sources with dataSourceURL instead of notion-search")
+        if let omittedChars = context.omittedLongDocumentChars {
+            page.append("documentChars: \(omittedChars)")
+            page.append("note: long page body omitted to save context; use notionalia_read_page(page_id) or notion-fetch with pageID if you need sections outside [outline]/[viewport]")
+        } else if context.collectionID != nil {
+            page.append("note: database view; use [database], notionalia_query_database, or notion-query-data-sources with dataSourceURL instead of notion-search")
         } else if let id = context.pageID, !id.isEmpty, context.document == nil {
-            page.append("note: use notion-fetch with pageID instead of notion-search if you need the page content")
+            page.append("note: use notionalia_read_page or notion-fetch with pageID instead of notion-search if you need the page content")
         }
         if !page.isEmpty { sections.append("[page]\n" + page.joined(separator: "\n")) }
 
@@ -176,6 +187,10 @@ public enum PromptBuilder {
 
         if let viewport = context.viewport, !viewport.isEmpty {
             sections.append("[viewport]\n" + viewport)
+        }
+
+        if let database = context.database, !database.isEmpty {
+            sections.append("[database]\n" + database)
         }
 
         if let document = context.document, !document.isEmpty {

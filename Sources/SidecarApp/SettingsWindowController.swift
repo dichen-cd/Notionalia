@@ -1,25 +1,24 @@
 import AppKit
 import SidecarCore
 
-/// Compact settings window (prototype): hotkey, default agent, scope and the
-/// read-only default. Everything else still lives in config.json.
+/// Compact settings window: hotkey, default mode (`plan` read-only / `build`
+/// read & write), session scope, and launch at login.
 final class SettingsWindowController: NSObject {
     private let store: ConfigStore
     private let window: NSWindow
     private let hotkeyField = NSTextField()
     private let agentPopup = NSPopUpButton()
     private let scopePopup = NSPopUpButton()
-    private let readOnlyCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let loginCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
     private let versionLabel = NSTextField(labelWithString: "")
 
-    /// Returns an error string, or nil when saved.
-    var onSave: ((String, String, String, Bool, Bool) -> String?)?
+    /// Returns an error string, or nil when saved: (hotkey, agent, scope, login).
+    var onSave: ((String, String, String, Bool) -> String?)?
 
     init(store: ConfigStore) {
         self.store = store
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 330),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                           styleMask: [.titled, .closable],
                           backing: .buffered, defer: false)
         super.init()
@@ -28,10 +27,8 @@ final class SettingsWindowController: NSObject {
 
     func show(welcome: String? = nil) {
         hotkeyField.stringValue = store.config.hotkey
-        agentPopup.selectItem(withTitle: store.config.agent.default)
-        if agentPopup.indexOfSelectedItem < 0 { agentPopup.selectItem(at: 0) }
+        agentPopup.selectItem(at: store.config.agent.default == "build" ? 1 : 0)
         scopePopup.selectItem(at: store.config.session.scope == "global" ? 1 : 0)
-        readOnlyCheck.state = store.config.write.defaultMode == "write" ? .off : .on
         loginCheck.state = LoginItem.isEnabled ? .on : .off
         statusLabel.stringValue = welcome ?? ""
         statusLabel.textColor = DesignTokens.textSecondary
@@ -44,7 +41,6 @@ final class SettingsWindowController: NSObject {
     var statusText: String { statusLabel.stringValue }
     var versionText: String { versionLabel.stringValue }
 
-
     private func build() {
         window.title = L10n.t("settings.title")
         window.isReleasedWhenClosed = false
@@ -54,15 +50,13 @@ final class SettingsWindowController: NSObject {
         hotkeyField.translatesAutoresizingMaskIntoConstraints = false
         hotkeyField.widthAnchor.constraint(equalToConstant: 150).isActive = true
 
-        agentPopup.addItems(withTitles: ["plan", "build"])
+        agentPopup.addItems(withTitles: [L10n.t("settings.mode.plan"),
+                                         L10n.t("settings.mode.build")])
         agentPopup.font = .systemFont(ofSize: 12.5)
 
         scopePopup.addItems(withTitles: [L10n.t("settings.scope.page"),
                                          L10n.t("settings.scope.global")])
         scopePopup.font = .systemFont(ofSize: 12.5)
-
-        readOnlyCheck.title = L10n.t("settings.readonly")
-        readOnlyCheck.font = .systemFont(ofSize: 12.5)
 
         loginCheck.title = L10n.t("settings.login")
         loginCheck.font = .systemFont(ofSize: 12.5)
@@ -81,7 +75,6 @@ final class SettingsWindowController: NSObject {
             row(label: L10n.t("settings.hotkey"), control: hotkeyField),
             row(label: L10n.t("settings.agent"), control: agentPopup),
             row(label: L10n.t("settings.scope"), control: scopePopup),
-            row(label: "", control: readOnlyCheck),
             row(label: "", control: loginCheck),
         ])
         rows.orientation = .vertical
@@ -143,11 +136,10 @@ final class SettingsWindowController: NSObject {
             statusLabel.textColor = DesignTokens.danger
             return
         }
-        let agent = agentPopup.titleOfSelectedItem ?? "plan"
+        let agent = agentPopup.indexOfSelectedItem == 1 ? "build" : "plan"
         let scope = scopePopup.indexOfSelectedItem == 1 ? "global" : "page"
-        let readOnly = readOnlyCheck.state == .on
         let login = loginCheck.state == .on
-        if let error = onSave?(hotkey, agent, scope, readOnly, login) {
+        if let error = onSave?(hotkey, agent, scope, login) {
             statusLabel.stringValue = error
             statusLabel.textColor = DesignTokens.danger
         } else {
@@ -156,12 +148,10 @@ final class SettingsWindowController: NSObject {
         }
     }
 
-    func saveForSelfCheck(hotkey: String, agent: String, scope: String,
-                   readOnly: Bool, login: Bool) {
+    func saveForSelfCheck(hotkey: String, agent: String, scope: String, login: Bool) {
         hotkeyField.stringValue = hotkey
-        agentPopup.selectItem(withTitle: agent)
+        agentPopup.selectItem(at: agent == "build" ? 1 : 0)
         scopePopup.selectItem(at: scope == "global" ? 1 : 0)
-        readOnlyCheck.state = readOnly ? .on : .off
         loginCheck.state = login ? .on : .off
         saveTapped()
     }

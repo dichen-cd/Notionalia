@@ -40,10 +40,12 @@ final class ChatSession {
     struct PermissionRequest: Sendable, Equatable {
         let id: String
         let action: String
+        let preview: WritePreview?
     }
 
-    /// Set by PanelController from the lock switch. The session's permission
-    /// ruleset enforces it server-side; the event handler below is a fallback.
+    /// Set by PanelController from the unified plan/build switch:
+    /// `plan` = read-only (writes denied server-side), `build` = read & write
+    /// (writes prompt with a preview card before applying).
     var isReadOnly = true
 
     /// MCP server name the guard rules are built for (`config.mcpServer`).
@@ -57,6 +59,9 @@ final class ChatSession {
     private var pendingPermission: PermissionRequest?
     private var deniedPermission = false
     private var blockedNoticeShown = false
+    /// When the user clicks "Allow session" on a write preview card, subsequent
+    /// Notion writes in this session auto-approve until reset or switching to plan.
+    private var autoApproveWritesThisSession = false
 
     private(set) var sessionID: String?
     private(set) var streaming = false
@@ -65,7 +70,8 @@ final class ChatSession {
     private var eventTask: Task<Void, Never>?
     private var accumulator = StreamAccumulator()
     private var idleTimer: Timer?
-    private var stallTimer: Timer?
+    private var healthTimer: Timer?
+    private var probingHealth = false
     private var streamConnected = false
     private var lastEventAt = Date()
     private var injected = Set<String>()
@@ -163,7 +169,7 @@ final class ChatSession {
         blockedNoticeShown = false
         streaming = true
         onStreamingChanged?(true)
-        startStallWatchdog()
+        startHealthProbe()
         do {
             try await client.setAgent(agent, sessionID: id)
             if let sessionID {
@@ -186,6 +192,9 @@ final class ChatSession {
 
     func setReadOnly(_ flag: Bool) {
         isReadOnly = flag
+        if flag {
+            autoApproveWritesThisSession = false
+        }
         if let sessionID, self.client != nil {
             Task { [weak self] in
                 guard let self else { return }
@@ -194,17 +203,21 @@ final class ChatSession {
         }
     }
 
-    /// Read-only denies every Notion tool and the tools that could reach it
-    /// around the prefix (`execute` runs Code Mode); reads are then re-allowed.
-    /// Write mode allows writes outright: the panel lock is the gate.
+    /// `plan` (read-only) denies every Notion write and tools that could reach
+    /// Notion around the prefix (`execute` runs Code Mode); reads (remote + local)
+    /// are allowed. `build` (read & write) sets Notion writes to `ask` so the
+    /// panel renders a diff/preview card before applying.
     private func applySessionPermissions(_ sessionID: String) async {
         guard let client else { return }
         var rules: [[String: String]] = [[
             "action": "\(mcpServer)_*", "resource": "*",
-            "effect": isReadOnly ? "deny" : "allow",
+            "effect": isReadOnly ? "deny" : "ask",
         ]]
         for tool in WorkspaceGuardRules.readTools {
             rules.append(["action": "\(mcpServer)_\(tool)", "resource": "*", "effect": "allow"])
+        }
+        for localTool in WorkspaceGuardRules.localReadTools {
+            rules.append(["action": localTool, "resource": "*", "effect": "allow"])
         }
         if isReadOnly {
             for action in Self.readOnlyDenied {
@@ -213,7 +226,7 @@ final class ChatSession {
         }
         do {
             try await client.updateSessionPermissions(sessionID: sessionID, permissions: rules)
-            Log.write("permissions: session \(sessionID) -> \(isReadOnly ? "read-only (deny writes)" : "write (allow)") server=\(mcpServer)")
+            Log.write("permissions: session \(sessionID) -> \(isReadOnly ? "plan (read-only)" : "build (ask before write)") server=\(mcpServer)")
         } catch {
             Log.write("permissions: session update failed: \(error.localizedDescription)")
         }
@@ -224,6 +237,13 @@ final class ChatSession {
         if decision == "reject" {
             deniedPermission = true
             onNotice?(L10n.t("notice.write_denied"))
+            reply(request, decision: "reject")
+            return
+        }
+        if decision == "session" {
+            autoApproveWritesThisSession = true
+            reply(request, decision: "once", message: "Approved for session")
+            return
         }
         reply(request, decision: decision)
     }
@@ -257,6 +277,7 @@ final class ChatSession {
     func adopt(sessionID: String) {
         onToolEnded?()
         deniedPermission = false
+        autoApproveWritesThisSession = false
         pendingPermission = nil
         onPermissionResolved?()
         if client == nil { client = try? OpenCodeClient() }
@@ -264,8 +285,9 @@ final class ChatSession {
         if client != nil { Task { await applySessionPermissions(sessionID) } }
         accumulator.reset()
         idleTimer?.invalidate()
-        stallTimer?.invalidate()
-        stallTimer = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
+        probingHealth = false
         streaming = false
         onStreamingChanged?(false)
         ensureEventStream()
@@ -294,9 +316,11 @@ final class ChatSession {
     func reset() {
         onToolEnded?()
         rejectPendingPermission()
+        autoApproveWritesThisSession = false
         sessionID = nil
-        stallTimer?.invalidate()
-        stallTimer = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
+        probingHealth = false
         injected.removeAll()
         accumulator.reset()
         idleTimer?.invalidate()
@@ -415,7 +439,13 @@ final class ChatSession {
             guard streaming, let id = event.permissionID else { return }
             let rawAction = event.permissionAction ?? "\(mcpServer)_write"
             let request = PermissionRequest(
-                id: id, action: NotionToolPolicy.displayName(rawAction, server: mcpServer))
+                id: id,
+                action: NotionToolPolicy.displayName(rawAction, server: mcpServer),
+                preview: event.permissionPreview)
+            if NotionToolPolicy.isLocalReadTool(rawAction) {
+                reply(request, decision: "once", message: "Notionalia local read")
+                return
+            }
             if NotionToolPolicy.isNotionTool(rawAction, server: mcpServer) {
                 if NotionToolPolicy.isRead(rawAction, server: mcpServer) {
                     reply(request, decision: "once", message: "Notion read")
@@ -427,12 +457,13 @@ final class ChatSession {
                         blockedNoticeShown = true
                         onNotice?(L10n.t("notice.write_blocked"))
                     }
-                    reply(request, decision: "reject", message: "Sidecar is read-only")
+                    reply(request, decision: "reject", message: "Notionalia is in plan (read-only) mode")
+                } else if autoApproveWritesThisSession {
+                    Log.write("permission: session auto-allow notion write \(rawAction)")
+                    reply(request, decision: "once", message: "Approved for session")
                 } else {
-                    // The lock is the gate: unlocked means writes may proceed
-                    // without another card on every tool call.
-                    Log.write("permission: auto-allow notion write \(rawAction)")
-                    reply(request, decision: "once", message: "Write mode")
+                    pendingPermission = request
+                    onPermission?(request)
                 }
                 return
             }
@@ -464,22 +495,34 @@ final class ChatSession {
         }
     }
 
-    /// If the stream is connected but silent (no first event, or a terminal
-    /// event never arrives), end the turn with an actionable error.
-    private func startStallWatchdog() {
-        stallTimer?.invalidate()
+    /// Long-thinking models and slow MCP/web tools can stay silent for minutes.
+    /// Never fail a turn on silence alone; instead, probe `opencode serve`
+    /// every 60s of silence and only report an error if the server is actually
+    /// unreachable (catching half-open TCP connections without false positives).
+    private func startHealthProbe() {
+        healthTimer?.invalidate()
+        probingHealth = false
         lastEventAt = Date()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.streaming else { return }
+                guard let self, self.streaming, !self.probingHealth else { return }
                 if self.pendingPermission != nil { return }
-                if Date().timeIntervalSince(self.lastEventAt) > 45 {
-                    self.finishTurn(notice: nil, error: L10n.t("notice.no_response"))
+                guard Date().timeIntervalSince(self.lastEventAt) >= 60 else { return }
+                guard let client = self.client else { return }
+                self.probingHealth = true
+                let reachable = await client.isReachable()
+                self.probingHealth = false
+                guard self.streaming else { return }
+                if reachable {
+                    self.lastEventAt = Date()
+                } else {
+                    Log.write("chat: health probe failed during turn; server unreachable")
+                    self.finishTurn(notice: nil, error: L10n.t("notice.server_unreachable"))
                 }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
-        stallTimer = timer
+        healthTimer = timer
     }
 
     private func scheduleIdleRender() {
@@ -523,8 +566,9 @@ final class ChatSession {
         toolName = nil
         onToolEnded?()
         idleTimer?.invalidate()
-        stallTimer?.invalidate()
-        stallTimer = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
+        probingHealth = false
         guard streaming else { return }
         streaming = false
         onStreamingChanged?(false)

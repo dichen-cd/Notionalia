@@ -14,10 +14,18 @@ public enum NotionToolPolicy {
         "check", "read", "view", "find", "resolve", "describe",
     ]
 
+    /// `true` for Notionalia's own fast local read-only plugin tools.
+    public static func isLocalReadTool(_ action: String) -> Bool {
+        let lowered = action.lowercased()
+        return WorkspaceGuardRules.localReadTools.contains(lowered)
+            || lowered.hasPrefix("notionalia_")
+    }
+
     /// Matches the tool ids of the configured MCP server. `notion` is always
     /// accepted because Notion's own tool names start with it.
     public static func isNotionTool(_ action: String, server: String = WorkspaceGuardRules.defaultServer) -> Bool {
         let lowered = action.lowercased()
+        if isLocalReadTool(lowered) { return false }
         let names = Set([server.lowercased(), WorkspaceGuardRules.defaultServer])
         return names.contains { lowered.hasPrefix("\($0)_") || lowered.hasPrefix("\($0)-") }
     }

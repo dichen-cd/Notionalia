@@ -8,6 +8,9 @@ struct Options {
     var pid: pid_t?
     var title: String?
     var pageID: String?
+    var databaseID: String?
+    var searchQuery: String?
+    var limit = 40
     var selectionText: String?
     var captureSelection = true
     var captureViewport = true
@@ -33,6 +36,12 @@ func parseOptions() -> Options {
             i += 1; if i < args.count { o.title = args[i] }
         case "--page-id":
             i += 1; if i < args.count { o.pageID = args[i] }
+        case "--database-id":
+            i += 1; if i < args.count { o.databaseID = args[i] }
+        case "--search":
+            i += 1; if i < args.count { o.searchQuery = args[i] }
+        case "--limit":
+            i += 1; if i < args.count, let n = Int(args[i]) { o.limit = n }
         case "--selection-text":
             i += 1; if i < args.count { o.selectionText = args[i] }
         case "--no-selection": o.captureSelection = false
@@ -55,6 +64,9 @@ func parseOptions() -> Options {
               --pid <n>          target process (default: Notion)
               --title <s>        override the AX window title
               --page-id <id>     override page identity
+              --database-id <id> render a cached database schema and rows (JSON)
+              --search <q>       search cached pages, databases, and blocks locally
+              --limit <n>        max rows/hits for --database-id / --search (default: 40)
               --selection-text   resolve this text as if it were selected (offline test)
               --no-selection     skip clipboard capture
               --no-viewport      skip AX viewport extraction
@@ -112,6 +124,35 @@ if opts.dictionary {
         print(jsonString(pages, pretty: opts.pretty))
     } catch {
         FileHandle.standardError.write(Data("dictionary failed: \(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+
+if let dbID = opts.databaseID {
+    do {
+        let virtual = VirtualState.load()
+        let store = try BlockStore(userID: virtual?.userID, preloadIndex: false)
+        guard let snap = store.databaseSnapshot(collectionID: dbID, limit: opts.limit) else {
+            FileHandle.standardError.write(Data("database \(dbID) not found in notion.db\n".utf8))
+            exit(1)
+        }
+        print(jsonString(snap, pretty: opts.pretty))
+    } catch {
+        FileHandle.standardError.write(Data("database query failed: \(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+
+if let query = opts.searchQuery {
+    do {
+        let virtual = VirtualState.load()
+        let store = try BlockStore(userID: virtual?.userID, preloadIndex: false)
+        let hits = store.searchLocal(query: query, limit: opts.limit)
+        print(jsonString(hits, pretty: opts.pretty))
+    } catch {
+        FileHandle.standardError.write(Data("local search failed: \(error)\n".utf8))
         exit(1)
     }
     exit(0)
@@ -187,11 +228,12 @@ let tVirtual = Date()
 let virtual = VirtualState.load()
 timings["virtualState"] = Date().timeIntervalSince(tVirtual) * 1000
 
-// Block store.
+// Block store (skip full page-title index when resolving by explicit --page-id or live AX URL).
 let tStore = Date()
 var store: BlockStore?
+let needsTitleIndex = opts.pageID == nil && windowURL == nil
 do {
-    store = try BlockStore(userID: virtual?.userID)
+    store = try BlockStore(userID: virtual?.userID, preloadIndex: needsTitleIndex)
     if let store { timings["blockStore"] = store.loadMS }
 } catch {
     errors.append("block store failed: \(error)")

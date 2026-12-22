@@ -11,6 +11,7 @@ public final class MarkdownRenderer {
 
     /// Headings only: no inline text rendering, no size cap.
     public func outline(pageID: String, limit: Int = 200) -> String {
+        store.ensureSubtreeLoaded(pageID: pageID)
         guard let page = store.block(pageID) else { return "" }
         var lines: [String] = []
         var visited = 0
@@ -41,6 +42,7 @@ public final class MarkdownRenderer {
     }
 
     public func render(pageID: String) -> RenderedDocument {
+        store.ensureSubtreeLoaded(pageID: pageID)
         guard let page = store.block(pageID) else {
             return RenderedDocument(markdown: "", blockCount: 0, truncated: false, outline: "")
         }

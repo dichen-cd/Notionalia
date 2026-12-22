@@ -38,9 +38,8 @@ enum DemoShot {
             panel.widthAnchor.constraint(equalToConstant: size.width),
             panel.heightAnchor.constraint(equalToConstant: size.height),
         ])
-        panel.setReadOnly(true)
         panel.setPinned(true)
-        panel.setAgent("build")
+        panel.setAgent("plan")
         panel.configureModelMenu(
             models: [ModelInfo(id: "deepseek-v4.1", providerID: "deepseek",
                                name: "DeepSeek V4.1")],

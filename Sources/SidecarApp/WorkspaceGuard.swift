@@ -12,6 +12,11 @@ enum WorkspaceGuard {
             .appendingPathComponent(".local/state/notionalia/workspace/opencode.jsonc")
     }
 
+    static var agentsFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/notionalia/workspace/AGENTS.md")
+    }
+
     static var legacyFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/state/sidecar/workspace/opencode.jsonc")
@@ -21,6 +26,7 @@ enum WorkspaceGuard {
         let manager = FileManager.default
         let directory = fileURL.deletingLastPathComponent()
         try? manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        ensureInstructions(server: server)
         if !manager.fileExists(atPath: fileURL.path),
            manager.fileExists(atPath: legacyFileURL.path) {
             try? manager.copyItem(at: legacyFileURL, to: fileURL)
@@ -31,6 +37,21 @@ enum WorkspaceGuard {
         try? WorkspaceGuardRules.content(server: server)
             .write(to: fileURL, atomically: true, encoding: .utf8)
         Log.write("workspace: wrote guard \(fileURL.path) server=\(server)")
+    }
+
+    /// Writes `~/.local/state/notionalia/workspace/AGENTS.md` on first run and
+    /// keeps it current when it still carries the managed marker (so user-owned
+    /// edits without the marker are never clobbered).
+    static func ensureInstructions(server: String) {
+        let manager = FileManager.default
+        let expected = WorkspaceGuardRules.workspaceAgentsMarkdown(server: server)
+        if manager.fileExists(atPath: agentsFileURL.path),
+           let existing = try? String(contentsOf: agentsFileURL, encoding: .utf8) {
+            guard existing.contains(WorkspaceGuardRules.managedAgentsPrefix),
+                  existing != expected else { return }
+        }
+        try? expected.write(to: agentsFileURL, atomically: true, encoding: .utf8)
+        Log.write("workspace: synced instructions \(agentsFileURL.path)")
     }
 
     /// Problems with the on-disk guard, or an empty array when it is intact.
@@ -58,6 +79,7 @@ enum WorkspaceGuard {
                                      withIntermediateDirectories: true)
         try? WorkspaceGuardRules.content(server: server)
             .write(to: fileURL, atomically: true, encoding: .utf8)
+        ensureInstructions(server: server)
         let remaining = issues(server: server)
         Log.write("workspace: repaired guard server=\(server) remaining=\(remaining.count)")
         return remaining

@@ -12,13 +12,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var workspaceTokens: [NSObjectProtocol] = []
     private lazy var settingsWindow: SettingsWindowController = {
         let controller = SettingsWindowController(store: store)
-        controller.onSave = { [weak self] hotkey, agent, scope, readOnly, login in
+        controller.onSave = { [weak self] hotkey, agent, scope, login in
             // Do not fold this into `self?.applySettings(...) ?? error`: optional
             // chaining flattens the returned `String?`, so the nil-on-success
             // result would be replaced by the error message.
             guard let self else { return nil }
-            return self.applySettings(hotkey: hotkey, agent: agent, scope: scope,
-                                      readOnly: readOnly, login: login)
+            return self.applySettings(hotkey: hotkey, agent: agent, scope: scope, login: login)
         }
         return controller
     }()
@@ -205,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applySettings(hotkey: String, agent: String, scope: String,
-                               readOnly: Bool, login: Bool) -> String? {
+                               login: Bool) -> String? {
         guard let spec = HotKeySpec.parse(hotkey) else {
             return L10n.t("settings.invalid_hotkey")
         }
@@ -222,6 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return L10n.t("settings.invalid_hotkey")
         }
+        let readOnly = agent == "plan"
         store.config.hotkey = hotkey
         store.config.agent.default = agent
         store.config.session.scope = scope
@@ -232,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             return L10n.t("settings.login_failed")
         }
-        controller.applySettings(agent: agent, readOnly: readOnly)
+        controller.applySettings(agent: agent)
         showItem?.title = "\(L10n.t("status.show"))   \(spec.display)"
         Log.write("settings: hotkey=\(spec.display) agent=\(agent) scope=\(scope) readonly=\(readOnly)")
         return nil

@@ -247,6 +247,13 @@ check("guard template is intact", WorkspaceGuardRules.issues(in: guardNotion, se
 check("guard template keeps codemode off", guardNotion.contains("\"codemode\": false"))
 check("guard exposes read tools",
       WorkspaceGuardRules.readTools.allSatisfy { guardNotion.contains("notion_\($0)\": \"allow\"") })
+check("guard exposes local read tools",
+      WorkspaceGuardRules.localReadTools.allSatisfy { guardNotion.contains("\"\($0)\": \"allow\"") })
+let agentsMD = WorkspaceGuardRules.workspaceAgentsMarkdown(server: "notion")
+check("workspace AGENTS.md has managed marker", agentsMD.contains(WorkspaceGuardRules.managedAgentsMarker))
+check("workspace AGENTS.md documents local tools", agentsMD.contains("notionalia_read_page") && agentsMD.contains("notionalia_query_database"))
+check("local read tools recognised by policy",
+      NotionToolPolicy.isLocalReadTool("notionalia_read_page") && !NotionToolPolicy.isNotionTool("notionalia_read_page"))
 
 let guardAlias = WorkspaceGuardRules.content(server: alias)
 check("alias guard is intact", WorkspaceGuardRules.issues(in: guardAlias, server: alias).isEmpty)
@@ -319,7 +326,7 @@ do {
             collection_id TEXT, last_edited_time REAL, alive INTEGER
         );
         CREATE TABLE collection (
-            id TEXT, name TEXT, parent_id TEXT, alive INTEGER
+            id TEXT, name TEXT, parent_id TEXT, schema TEXT, alive INTEGER
         );
         INSERT INTO block VALUES (
             '43d96060-b89b-80cd-8b27-e70d0e75d142', 'page', 'sp1', 'u1',
@@ -354,7 +361,13 @@ do {
         );
         INSERT INTO collection VALUES (
             '33f8f6ca-1c15-4c15-b133-c58d64bcfc4c', '[["Conspiracy of Sisyphus"]]',
-            '015ff035-5c89-4d88-b6ff-9a2ac9a7fc2e', 1
+            '015ff035-5c89-4d88-b6ff-9a2ac9a7fc2e',
+            '{"title":{"name":"Name","type":"title"},"st01":{"name":"Status","type":"status"}}', 1
+        );
+        INSERT INTO block VALUES (
+            'row11111-1111-1111-1111-111111111111', 'page', 'sp1', 'u1',
+            '{"title":[["Ship v0.2"]],"st01":[["In progress"]]}', NULL, NULL,
+            '33f8f6ca-1c15-4c15-b133-c58d64bcfc4c', NULL, 1797823229000, 1
         );
         INSERT INTO block VALUES (
             '41796060-b89b-81bf-85bb-d2f969c997f8', 'collection_view_page', 'sp1', 'u1',
@@ -363,11 +376,11 @@ do {
         );
         INSERT INTO collection VALUES (
             '40396060-b89b-8107-906e-000bfdbfd921', '[["Memories"]]',
-            '40396060-b89b-817a-9d10-f2352c191831', 1
+            '40396060-b89b-817a-9d10-f2352c191831', NULL, 1
         );
         INSERT INTO collection VALUES (
             '41796060-b89b-8103-b65b-000b5b510a6d', '[["Memories"]]',
-            '41796060-b89b-81bf-85bb-d2f969c997f8', 1
+            '41796060-b89b-81bf-85bb-d2f969c997f8', NULL, 1
         );
         """
         sqlite3_exec(handle, schema, nil, nil, nil)
@@ -441,6 +454,26 @@ do {
                 store: store)
             equal("multi-block selection finds start block", multi.blockID, "b1111111-1111-1111-1111-111111111111")
             check("multi-block sets spansMultipleBlocks", multi.spansMultipleBlocks)
+
+            // 9. On-demand lazy BlockStore (preloadIndex: false) renders page, database, and local search.
+            if let lazy = try? BlockStore(databasePath: dbURL.path, userID: "u1", preloadIndex: false) {
+                let doc = MarkdownRenderer(store: lazy).render(pageID: "43d96060-b89b-80cd-8b27-e70d0e75d142")
+                check("lazy render includes child blocks", doc.markdown.contains("Second paragraph on yesterday page"))
+
+                let dbSnap = lazy.databaseSnapshot(collectionID: "015ff035-5c89-4d88-b6ff-9a2ac9a7fc2e")
+                equal("database snapshot resolves via collection_view_page ID", dbSnap?.collectionID, "33f8f6ca-1c15-4c15-b133-c58d64bcfc4c")
+                equal("database snapshot row count", dbSnap?.rows.count, 1)
+                check("database markdown includes row title, status, and pageID",
+                      (dbSnap?.markdown.contains("Ship v0.2") ?? false)
+                      && (dbSnap?.markdown.contains("In progress") ?? false)
+                      && (dbSnap?.markdown.contains("row11111-1111-1111-1111-111111111111") ?? false))
+
+                let hits = lazy.searchLocal(query: "Second paragraph")
+                equal("local search finds matching block", hits.first?.blockID, "b2222222-2222-2222-2222-222222222222")
+                equal("local search maps block to owning page", hits.first?.pageID, "43d96060-b89b-80cd-8b27-e70d0e75d142")
+            } else {
+                check("lazy BlockStore opened", false)
+            }
         } else {
             check("synthetic BlockStore opened", false)
         }
@@ -583,13 +616,117 @@ check("no document layer", !layeredPrompt.contains("[document]"))
 check("fetch hint when document omitted", layeredPrompt.contains("notion-fetch with pageID"))
 
 let dbContext = PromptContext(pageTitle: "Tasks", pageID: "db-page-1",
-                              collectionID: "coll-1", blockID: "blk-9")
+                              collectionID: "coll-1", blockID: "blk-9",
+                              database: "# Tasks\n| Title | pageID |\n| --- | --- |\n| Ship | `row-1` |")
 let dbPrompt = PromptBuilder.build(context: dbContext, userText: "list open")
 check("database prompt carries pageID", dbPrompt.contains("pageID: db-page-1"))
 check("database prompt carries collectionID", dbPrompt.contains("collectionID: coll-1"))
 check("database prompt carries dataSourceURL", dbPrompt.contains("dataSourceURL: collection://coll-1"))
+check("database prompt carries [database] layer", dbPrompt.contains("[database]\n# Tasks"))
 check("standalone blockID included in [page]", dbPrompt.contains("blockID: blk-9"))
 check("database prompt hints query-data-sources", dbPrompt.contains("notion-query-data-sources"))
+
+print("== write preview & quick actions ==")
+let askWithInputJSON = #"{"type":"permission.asked","data":{"sessionID":"ses_1","id":"per_2","action":"notion_notion-update-page","metadata":{"input":{"page_id":"43d96060-b89b-80cd-8b27-e70d0e75d142","command":"update_content","content_updates":[{"old_str":"Before line","new_str":"After line"}]}}}}"#
+if let ev = decode(askWithInputJSON), let preview = ev.permissionPreview {
+    check("write preview flagged as notion write", preview.isNotionWrite)
+    check("write preview headline includes page prefix", preview.headline.contains("43d96060"))
+    check("write preview includes old diff line", preview.detailLines.contains("- Before line"))
+    check("write preview includes new diff line", preview.detailLines.contains("+ After line"))
+} else {
+    check("permission.asked decodes write preview", false)
+}
+check("plan mode hides build-only quick actions",
+      !QuickAction.matching("", isBuildMode: false).contains(where: { $0.id == "apply" }))
+check("build mode includes apply quick action",
+      QuickAction.matching("app", isBuildMode: true).contains(where: { $0.id == "apply" }))
+check("quick action prompt targets selection when present",
+      QuickAction.all[0].buildPrompt(hasSelection: true, isBuildMode: false).contains("selected text"))
+
+print("== context budget & deduplication ==")
+do {
+    let shortDoc = "# Daily Note\nFirst paragraph with details about planning.\nSecond paragraph with conclusion."
+    let sameViewport = "Daily Note\nFirst paragraph with details about planning.\nSecond paragraph with conclusion."
+
+    // 1. Short page turn 1: inline [document] + [outline], omit overlapping [viewport].
+    let t1 = ContextBudget.decide(
+        isCollection: false, document: shortDoc, documentTruncated: false,
+        database: nil, outline: "H1 Daily Note · b1", viewport: sameViewport,
+        lastEdited: 1000, previousInjectedEditedAt: nil, lastSentViewport: nil,
+        declined: false, forceFullDocument: false)
+    check("short page turn 1 includes document", t1.includeDocument)
+    check("short page turn 1 includes outline", t1.includeOutline)
+    check("short page turn 1 omits redundant viewport", !t1.includeViewport)
+    check("short page turn 1 has no omittedLongDocumentChars", t1.omittedLongDocumentChars == nil)
+
+    // 2. Short page turn 2 (unchanged): omit document, outline, and viewport.
+    let t2 = ContextBudget.decide(
+        isCollection: false, document: shortDoc, documentTruncated: false,
+        database: nil, outline: "H1 Daily Note · b1", viewport: sameViewport,
+        lastEdited: 1000, previousInjectedEditedAt: 1000, lastSentViewport: nil,
+        declined: false, forceFullDocument: false)
+    check("short page turn 2 omits document", !t2.includeDocument)
+    check("short page turn 2 omits outline", !t2.includeOutline)
+    check("short page turn 2 omits covered viewport", !t2.includeViewport)
+
+    // 3. Short page turn 2 with fresh unsaved AX typing not yet in notion.db -> includes viewport!
+    let freshViewport = "Brand new unsaved paragraph typed just now\nAnother brand new unsaved line"
+    let t2Unsaved = ContextBudget.decide(
+        isCollection: false, document: shortDoc, documentTruncated: false,
+        database: nil, outline: "H1 Daily Note · b1", viewport: freshViewport,
+        lastEdited: 1000, previousInjectedEditedAt: 1000, lastSentViewport: nil,
+        declined: false, forceFullDocument: false)
+    check("unsaved AX edit triggers viewport", t2Unsaved.includeViewport)
+
+    // 4. Long page (> 8,000 chars) turn 1: lazy mode omits [document], sends [outline] + compact [viewport].
+    let longDoc = String(repeating: "Long section content with technical details.\n", count: 250)
+    let vpTop = "Top section visible on screen right now."
+    let longT1 = ContextBudget.decide(
+        isCollection: false, document: longDoc, documentTruncated: false,
+        database: nil, outline: "H1 Intro · b1", viewport: vpTop,
+        lastEdited: 2000, previousInjectedEditedAt: nil, lastSentViewport: nil,
+        declined: false, forceFullDocument: false)
+    check("long page turn 1 omits full document", !longT1.includeDocument)
+    equal("long page turn 1 records omitted char count", longT1.omittedLongDocumentChars, longDoc.count)
+    check("long page turn 1 includes outline", longT1.includeOutline)
+    check("long page turn 1 includes compact viewport", longT1.includeViewport && longT1.viewportMaxChars == ContextBudget.compactViewportChars)
+
+    // 5. Long page turn 2 without scrolling -> omits document, outline, and unchanged viewport.
+    let longT2Same = ContextBudget.decide(
+        isCollection: false, document: longDoc, documentTruncated: false,
+        database: nil, outline: "H1 Intro · b1", viewport: vpTop,
+        lastEdited: 2000, previousInjectedEditedAt: 2000, lastSentViewport: vpTop,
+        declined: false, forceFullDocument: false)
+    check("long page turn 2 unchanged omits outline", !longT2Same.includeOutline)
+    check("long page turn 2 unchanged omits viewport", !longT2Same.includeViewport)
+
+    // 6. Long page turn 3 after scrolling -> includes ONLY the new compact viewport.
+    let vpBottom = "Bottom section after user scrolled down."
+    let longT3Scrolled = ContextBudget.decide(
+        isCollection: false, document: longDoc, documentTruncated: false,
+        database: nil, outline: "H1 Intro · b1", viewport: vpBottom,
+        lastEdited: 2000, previousInjectedEditedAt: 2000, lastSentViewport: vpTop,
+        declined: false, forceFullDocument: false)
+    check("long page turn 3 scrolled includes new viewport", longT3Scrolled.includeViewport)
+    check("long page turn 3 scrolled still omits outline", !longT3Scrolled.includeOutline)
+
+    // 7. Manual Re-inject on long page forces full [document].
+    let forced = ContextBudget.decide(
+        isCollection: false, document: longDoc, documentTruncated: false,
+        database: nil, outline: "H1 Intro · b1", viewport: vpTop,
+        lastEdited: 2000, previousInjectedEditedAt: nil, lastSentViewport: nil,
+        declined: false, forceFullDocument: true)
+    check("manual re-inject forces full document on long page", forced.includeDocument)
+    check("manual re-inject clears omittedLongDocumentChars", forced.omittedLongDocumentChars == nil)
+
+    // 8. PromptBuilder includes documentChars + lazy hint when omittedLongDocumentChars is set.
+    let lazyPrompt = PromptBuilder.build(
+        context: PromptContext(pageTitle: "Big Doc", pageID: "pg-big", outline: "H1 Intro · b1",
+                               viewport: vpTop, omittedLongDocumentChars: 12_500),
+        userText: "summarize")
+    check("lazy prompt carries documentChars", lazyPrompt.contains("documentChars: 12500"))
+    check("lazy prompt hints notionalia_read_page", lazyPrompt.contains("notionalia_read_page"))
+}
 equal("history strips context layers",
       PromptBuilder.visibleUserText("[page]\ntitle: X\n\n[user]\nhello"), "hello")
 equal("history leaves plain text alone",
