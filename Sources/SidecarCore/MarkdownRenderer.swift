@@ -142,9 +142,22 @@ public final class MarkdownRenderer {
                 let name = RichText.field(b.properties, "title") ?? link
                 line = "[\(name)](\(link))"
             case "collection_view":
-                line = "[[database view]]"
+                if let collID = b.collectionID, !collID.isEmpty {
+                    let name = store.collectionName(collID)
+                    let label = name.map { "database view: \($0)" } ?? "database view"
+                    line = "[[\(label)|collection://\(collID)]]"
+                } else {
+                    line = "[[database view|\(b.id)]]"
+                }
             case "collection_view_page":
-                line = "[[database: \(plain.isEmpty ? b.id : plain)]]"
+                let name = plain.isEmpty
+                    ? (b.collectionID.flatMap { store.collectionName($0) } ?? b.id)
+                    : plain
+                if let collID = b.collectionID, !collID.isEmpty {
+                    line = "[[database: \(name)|\(b.id)|collection://\(collID)]]"
+                } else {
+                    line = "[[database: \(name)|\(b.id)]]"
+                }
             case "transclusion_reference", "transclusion_container", "alias":
                 line = "[[\(b.type)]]"
             case "table_of_contents":

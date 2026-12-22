@@ -102,28 +102,6 @@ if opts.trustPrompt {
     _ = AX.requestTrust()
 }
 
-guard let app = findNotionApp(pid: opts.pid) else {
-    FileHandle.standardError.write(Data("Notion is not running\n".utf8))
-    exit(1)
-}
-
-let pid = app.processIdentifier
-var errors: [String] = []
-
-if AX.isTrusted {
-    AX.enableAccessibility(pid: pid)
-}
-
-if opts.activate {
-    app.activate()
-    usleep(900_000)
-}
-
-if opts.dumpAX {
-    for line in AX.dumpTree(pid: pid) { print(line) }
-    exit(0)
-}
-
 if opts.dictionary {
     do {
         let virtual = VirtualState.load()
@@ -131,7 +109,7 @@ if opts.dictionary {
         let pages = store.blocks.values.filter { $0.type == "page" }
             .map { ["id": $0.id, "title": store.titleText(of: $0)] }
             .sorted { ($0["title"] ?? "") < ($1["title"] ?? "") }
-        print(jsonString(pages, pretty: true))
+        print(jsonString(pages, pretty: opts.pretty))
     } catch {
         FileHandle.standardError.write(Data("dictionary failed: \(error)\n".utf8))
         exit(1)
@@ -139,36 +117,68 @@ if opts.dictionary {
     exit(0)
 }
 
+let app = findNotionApp(pid: opts.pid)
+let needsNotionApp = opts.dumpAX || opts.activate || opts.captureViewport || opts.captureSelection || (opts.pageID == nil && opts.title == nil)
+if app == nil && needsNotionApp {
+    FileHandle.standardError.write(Data("Notion is not running\n".utf8))
+    exit(1)
+}
+
+let pid = app?.processIdentifier
+var errors: [String] = []
+
+if let pid, AX.isTrusted {
+    AX.enableAccessibility(pid: pid)
+}
+
+if opts.activate, let app {
+    app.activate()
+    usleep(900_000)
+}
+
+if opts.dumpAX, let pid {
+    for line in AX.dumpTree(pid: pid) { print(line) }
+    exit(0)
+}
+
 var timings: [String: Double] = [:]
 
 let frontmost = NSWorkspace.shared.frontmostApplication
-let isFrontmost = frontmost?.processIdentifier == pid
+let isFrontmost = pid != nil && frontmost?.processIdentifier == pid
 let screenLocked = ScreenState.isLocked
-let target = TargetInfo(bundleID: app.bundleIdentifier,
-                        name: app.localizedName,
-                        pid: pid,
+let target = TargetInfo(bundleID: app?.bundleIdentifier,
+                        name: app?.localizedName,
+                        pid: pid ?? 0,
                         frontmost: isFrontmost,
                         screenLocked: screenLocked)
 
-if screenLocked {
-    errors.append("screen is locked; AX panels are not rendered and the AX tree is degenerate")
-} else if !isFrontmost {
-    errors.append("Notion is not frontmost; selection capture skipped")
+if app != nil {
+    if screenLocked {
+        errors.append("screen is locked; AX panels are not rendered and the AX tree is degenerate")
+    } else if !isFrontmost {
+        errors.append("Notion is not frontmost; selection capture skipped")
+    }
 }
 
 let axTrusted = AX.isTrusted
-if !axTrusted {
+if app != nil && !axTrusted {
     errors.append("Accessibility permission not granted; AX title/viewport/selection unavailable")
 }
 
-// Window title (AX is the only real-time source).
+// Window title and real-time AXWebArea URL.
 var windowTitle: String? = opts.title
-if windowTitle == nil, axTrusted {
+var windowURL: String? = nil
+if windowTitle == nil, let pid, axTrusted {
     let t0 = Date()
     windowTitle = AX.windowTitle(pid: pid)
     timings["axTitle"] = Date().timeIntervalSince(t0) * 1000
 }
-if windowTitle == nil, opts.title == nil {
+if opts.title == nil, opts.pageID == nil, let pid, axTrusted, !screenLocked {
+    let t0 = Date()
+    windowURL = AX.webAreaURL(pid: pid)
+    timings["axURL"] = Date().timeIntervalSince(t0) * 1000
+}
+if windowTitle == nil, opts.title == nil, opts.pageID == nil {
     errors.append("AX window title unavailable")
 }
 
@@ -190,8 +200,8 @@ let storeLoadMS = Date().timeIntervalSince(tStore) * 1000
 if store == nil { timings["blockStore"] = storeLoadMS }
 
 let identity = store.map {
-    IdentityResolver.resolve(windowTitle: windowTitle, virtual: virtual,
-                             store: $0, overridePageID: opts.pageID)
+    IdentityResolver.resolve(windowTitle: windowTitle, windowURL: windowURL,
+                             virtual: virtual, store: $0, overridePageID: opts.pageID)
 }
 if let identity {
     errors.append(contentsOf: identity.warnings)
@@ -199,7 +209,8 @@ if let identity {
 
 // Document.
 var document: DocumentSnapshot?
-if opts.renderDocument, let identity, let pageID = identity.pageID, let store {
+if opts.renderDocument, let identity, let pageID = identity.pageID,
+   identity.collectionID == nil, let store {
     let t0 = Date()
     let renderer = MarkdownRenderer(store: store)
     let rendered = renderer.render(pageID: pageID)
@@ -211,7 +222,7 @@ if opts.renderDocument, let identity, let pageID = identity.pageID, let store {
 
 // Viewport.
 var viewport: ViewportSnapshot?
-if opts.captureViewport, axTrusted, !screenLocked {
+if opts.captureViewport, let pid, axTrusted, !screenLocked {
     let t0 = Date()
     let result = AX.viewportText(pid: pid)
     let ms = Date().timeIntervalSince(t0) * 1000
@@ -231,7 +242,7 @@ if let forced = opts.selectionText {
         selection = SelectionSnapshot(text: nil, kind: .none, source: "screen-locked", ms: 0)
     } else if !isFrontmost {
         selection = SelectionSnapshot(text: nil, kind: .none, source: "not-frontmost", ms: 0)
-    } else {
+    } else if let pid {
         let result = SelectionCapture.capture(pid: pid, restore: opts.restoreClipboard)
         timings["selection"] = result.ms
         selection = SelectionSnapshot(text: result.text,
@@ -244,11 +255,13 @@ if let forced = opts.selectionText {
 var block: BlockMatch?
 if let text = selection?.text, let store {
     let t0 = Date()
-    let resolved = BlockResolver.resolve(selection: text, store: store)
+    let resolved = BlockResolver.resolve(selection: text, pageID: identity?.pageID, store: store)
     timings["blockResolver"] = Date().timeIntervalSince(t0) * 1000
     block = BlockMatch(blockID: resolved.blockID, confidence: resolved.confidence,
                        matchedBy: resolved.matchedBy, candidates: resolved.candidates)
     selection?.kind = resolved.kind
+} else if let urlBlockID = identity?.urlBlockID {
+    block = BlockMatch(blockID: urlBlockID, confidence: "high", matchedBy: "url-fragment")
 }
 
 let report = ProbeReport(ok: errors.isEmpty || identity?.pageID != nil,

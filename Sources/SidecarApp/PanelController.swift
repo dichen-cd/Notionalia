@@ -55,7 +55,14 @@ final class PanelController: NSObject, NSWindowDelegate {
         var lastEdited: Double?
     }
     private var lastPageTitle: String?
+    private var lastWindowURL: String?
     private var lastPageID: String?
+    private var lastCollectionID: String?
+    private var lastIsCollection = false
+    private var activeBlockID: String?
+    private var lastFocusedBlockText: String?
+    private var lastFocusedBlockPageID: String?
+    private var lastPassiveBlockText: String?
     private var warnedTitles = Set<String>()
     private var lastUserText: String?
     private var schemaWarned = false
@@ -195,8 +202,12 @@ final class PanelController: NSObject, NSWindowDelegate {
             Log.write("history: removed \(id) from the panel list")
         }
         root.onClearSelection = { [weak self] in
-            self?.pendingSelection = nil
-            self?.root.setSelection(nil)
+            guard let self else { return }
+            self.pendingSelection = nil
+            self.root.setSelection(nil)
+            self.activeBlockID = self.lastWindowURL.flatMap(VirtualState.blockID(fromURL:))
+            self.root.setFooter(pageID: self.lastPageID ?? self.lastCollectionID,
+                                blockID: self.activeBlockID)
         }
         root.onOpenAccessibility = { PanelController.openAccessibilitySettings() }
         root.onSend = { [weak self] text in
@@ -273,11 +284,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         turnCount = 0
         warnedTitles.removeAll()
         pendingSelection = nil
+        activeBlockID = lastWindowURL.flatMap(VirtualState.blockID(fromURL:))
         root.closeContextPopover()
         root.clearTranscript()
         root.setSelection(nil)
-        root.setFooter(pageID: lastPageID, blockID: nil)
-        root.setContextState(lastPageTitle == nil ? .notInContext : .willInject)
+        root.setFooter(pageID: lastPageID ?? lastCollectionID, blockID: activeBlockID)
+        root.setContextState((lastPageTitle == nil || lastIsCollection) ? .notInContext : .willInject)
         Log.write("panel: new chat")
     }
 
@@ -369,18 +381,43 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     /// Hotkey path: capture the selection *before* the panel takes focus, then
-    /// toggle. Never activates Notion, so it is safe while Chrome is frontmost.
+    /// toggle. Works both when the panel is hidden and when it is already
+    /// visible alongside Notion (just not key). Never activates Notion, so it
+    /// is safe while Chrome is frontmost.
     func hotkeyPressed() {
         if window.isVisible, window.isKeyWindow {
             hide(userInitiated: true)
             return
         }
-        if !window.isVisible, tracker.isFrontmost, AX.isTrusted, let pid = tracker.pid {
-            let capture = SelectionCapture.capture(pid: pid, restore: true)
-            if let text = capture.text, !text.isEmpty {
+        if !window.isKeyWindow, tracker.isFrontmost, AX.isTrusted, let pid = tracker.pid {
+            let axInfo = tracker.focusedBlockInfo()
+            let capturedText: String?
+            if let axSelected = axInfo?.selectedText, !axSelected.isEmpty {
+                capturedText = axSelected
+                Log.write("panel: hotkey captured AX selection \(axSelected.count) chars")
+            } else {
+                let capture = SelectionCapture.capture(pid: pid, restore: true)
+                capturedText = capture.text
+                if let text = capture.text, !text.isEmpty {
+                    Log.write("panel: hotkey captured selection \(text.count) chars in \(Int(capture.ms)) ms")
+                }
+            }
+            if let text = capturedText, !text.isEmpty {
                 pendingSelection = text
                 root.setSelection(text)
-                Log.write("panel: hotkey captured selection \(text.count) chars in \(Int(capture.ms)) ms")
+                if let resolved = notion.resolveBlockID(text: text, pageID: lastPageID, refreshIfMissing: true),
+                   let bid = resolved.blockID {
+                    activeBlockID = bid
+                    root.setFooter(pageID: lastPageID ?? lastCollectionID, blockID: bid)
+                }
+            } else if let blockText = axInfo?.blockText, !blockText.isEmpty {
+                lastFocusedBlockText = blockText
+                lastFocusedBlockPageID = lastPageID
+                if let resolved = notion.resolveBlockID(text: blockText, pageID: lastPageID, refreshIfMissing: true),
+                   let bid = resolved.blockID {
+                    activeBlockID = bid
+                    root.setFooter(pageID: lastPageID ?? lastCollectionID, blockID: bid)
+                }
             }
         }
         toggle()
@@ -649,6 +686,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private func attachObserver() {
         guard let pid = tracker.pid else { return }
+        tracker.ensureAccessibilityEnabled()
         if observer == nil {
             observer = AXWindowObserver(pid: pid) { [weak self] in
                 self?.scheduleReposition()
@@ -717,62 +755,121 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard now - lastTitleTime >= 0.4 else { return }
         lastTitleTime = now
         let windowTitle = tracker.focusedWindowTitle()
+        let windowURL = tracker.focusedWindowURL()
         let title = IdentityResolver.pageTitle(fromWindowTitle: windowTitle)
-        if title != lastPageTitle {
+        if title != lastPageTitle || windowURL != lastWindowURL {
+            let titleChanged = title != lastPageTitle
             lastPageTitle = title
+            lastWindowURL = windowURL
             lastPageID = nil
+            lastCollectionID = nil
+            lastIsCollection = false
+            activeBlockID = windowURL.flatMap(VirtualState.blockID(fromURL:))
+            lastFocusedBlockText = nil
+            lastFocusedBlockPageID = nil
+            lastPassiveBlockText = nil
             root.setPageTitle(title)
-            // A new window title means a different page view until identity
-            // says otherwise; never leave the old page's context state behind.
-            root.setFooterPageID(nil)
+            // A new window title or URL means a different page view until
+            // identity says otherwise; never leave the old page's context state behind.
+            root.setFooter(pageID: nil, blockID: activeBlockID)
             root.setContextState(.notInContext)
-            if store.config.session.scope == "global", let title = title, !title.isEmpty {
+            if titleChanged, store.config.session.scope == "global", let title = title, !title.isEmpty {
                 root.appendAssistantNotice(L10n.t("context.switched", title))
             }
-            resolveIdentity(for: title)
+            resolveIdentity(windowTitle: windowTitle, title: title, windowURL: windowURL)
+            return
+        }
+        updateFocusedBlockIfNeeded()
+    }
+
+    /// Passively resolves the currently focused/selected block while Notion is
+    /// frontmost using read-only AX attributes (no ⌘C, no clipboard noise).
+    private func updateFocusedBlockIfNeeded() {
+        guard tracker.isFrontmost, AX.isTrusted, pendingSelection == nil else { return }
+        guard let info = tracker.focusedBlockInfo() else { return }
+        let candidate = info.selectedText ?? info.blockText
+        guard let candidate, !candidate.isEmpty, candidate != lastPassiveBlockText else { return }
+        lastPassiveBlockText = candidate
+        lastFocusedBlockText = candidate
+        lastFocusedBlockPageID = lastPageID
+        if let resolved = notion.resolveBlockID(text: candidate, pageID: lastPageID),
+           let bid = resolved.blockID, bid != activeBlockID {
+            activeBlockID = bid
+            root.setFooter(pageID: lastPageID ?? lastCollectionID, blockID: bid)
         }
     }
 
-    private func resolveIdentity(for title: String?) {
+    private func resolveIdentity(windowTitle: String?, title: String?, windowURL: String?) {
         identityTask?.cancel()
-        guard let title else { return }
-        if let cached = identityCache[title] {
+        guard title != nil || windowURL != nil else { return }
+        let cacheKey: String?
+        if let windowURL, !windowURL.isEmpty {
+            cacheKey = windowURL
+        } else if let title, !title.hasPrefix("@") {
+            cacheKey = "title:" + title
+        } else {
+            cacheKey = nil
+        }
+        if let cacheKey, let cached = identityCache[cacheKey] {
             applyIdentity(cached)
             return
         }
-        if let warm = notion.identity(windowTitle: title),
-           warm.pageID != nil || warm.isCollection {
-            identityCache[title] = warm
+        if let warm = notion.identity(windowTitle: windowTitle, windowURL: windowURL),
+           warm.cachedInStore || warm.isCollection {
+            if let cacheKey, warm.pageID != nil || warm.collectionID != nil {
+                identityCache[cacheKey] = warm
+            }
             applyIdentity(warm)
-            Log.write("identity: warm store title=\(title) page=\(warm.pageID ?? "collection")")
+            Log.write("identity: warm store title=\(title ?? "nil") page=\(warm.pageID ?? "nil") collection=\(warm.collectionID ?? "nil")")
             return
         }
+        // If AX URL already gave us a pageID that isn't in the warm store yet
+        // (e.g. a brand-new page), surface it right away while refreshing from disk.
+        if let windowURL, let parsed = VirtualState.parseURL(windowURL), let pid = parsed.pageID {
+            root.setFooter(pageID: pid, blockID: parsed.blockID ?? activeBlockID)
+        }
+        let expectedTitle = title
+        let expectedURL = windowURL
         identityTask = Task { [weak self] in
             let summary = await Task.detached(priority: .utility) {
-                NotionContext.resolveIdentity(windowTitle: title)
+                NotionContext.resolveIdentity(windowTitle: windowTitle, windowURL: windowURL)
             }.value
-            guard !Task.isCancelled, let self, self.lastPageTitle == title,
+            guard !Task.isCancelled, let self,
+                  self.lastPageTitle == expectedTitle,
+                  self.lastWindowURL == expectedURL,
                   let summary else { return }
-            self.identityCache[title] = summary
+            if let cacheKey, (summary.pageID != nil || summary.collectionID != nil), summary.cachedInStore {
+                self.identityCache[cacheKey] = summary
+            }
             self.applyIdentity(summary)
         }
     }
 
     private func applyIdentity(_ summary: NotionContext.IdentitySummary) {
         lastPageID = summary.pageID
+        lastCollectionID = summary.collectionID
+        lastIsCollection = summary.isCollection
+        if let resolvedTitle = summary.title, !resolvedTitle.isEmpty,
+           resolvedTitle != lastPageTitle {
+            root.setPageTitle(resolvedTitle)
+        }
+        if let urlBlock = summary.urlBlockID {
+            activeBlockID = urlBlock
+        }
+        let footerID = summary.pageID ?? summary.collectionID
         if store.config.session.scope == "page" {
-            switchToPage(summary.pageID)
+            switchToPage(footerID, isCollection: summary.isCollection)
             checkNotionMCPIfNeeded()
-            Log.write("identity: title=\(lastPageTitle ?? "nil") page=\(summary.pageID ?? "nil") collection=\(summary.isCollection)")
+            Log.write("identity: title=\(summary.title ?? lastPageTitle ?? "nil") page=\(summary.pageID ?? "nil") collection=\(summary.collectionID ?? "nil")")
             return
         }
         checkNotionMCPIfNeeded()
-        root.setFooterPageID(summary.pageID)
+        root.setFooter(pageID: footerID, blockID: activeBlockID)
         switch root.currentContextState {
         case .inContext, .compacted, .suppressed:
             break
         case .willInject, .notInContext:
-            guard let pageID = summary.pageID else {
+            guard let pageID = summary.pageID, !summary.isCollection else {
                 root.setContextState(.notInContext)
                 break
             }
@@ -787,7 +884,7 @@ final class PanelController: NSObject, NSWindowDelegate {
                 root.setContextState(.willInject)
             }
         }
-        Log.write("identity: title=\(lastPageTitle ?? "nil") page=\(summary.pageID ?? "nil") collection=\(summary.isCollection)")
+        Log.write("identity: title=\(summary.title ?? lastPageTitle ?? "nil") page=\(summary.pageID ?? "nil") collection=\(summary.collectionID ?? "nil")")
     }
 
     private func updateTrustBanner() {
@@ -1108,31 +1205,40 @@ extension PanelController {
         Log.write("panel: send \(text.count) chars")
 
         let windowTitle = tracker.focusedWindowTitle()
+        let windowURL = tracker.focusedWindowURL()
         // The viewport is only materialised for the visible list, so it is the
         // one layer that still works for database windows and long pages.
         let viewport = tracker.pid.flatMap { pid -> String? in
             guard AX.isTrusted else { return nil }
+            tracker.ensureAccessibilityEnabled()
             let result = AX.viewportText(pid: pid, maxChars: 4_000)
             return result.text.isEmpty ? nil : result.text
         }
+        let focusedText = lastFocusedBlockPageID == lastPageID ? lastFocusedBlockText : nil
         let snapshot = notion.snapshot(windowTitle: windowTitle,
+                                       windowURL: windowURL,
                                        selection: pendingSelection,
+                                       focusedBlockText: focusedText,
                                        viewport: viewport,
                                        maxDocumentChars: store.config.context.maxDocChars)
         if let title = snapshot.title {
             lastPageTitle = title
             root.setPageTitle(title)
         }
+        let effectiveID = snapshot.pageID ?? snapshot.collectionID
         if store.config.session.scope == "page", let active = activePageID,
-           let current = snapshot.pageID, active != current {
+           let current = effectiveID, active != current {
             root.appendAssistantNotice(L10n.t("history.switch_page", lastPageTitle ?? "this page"))
             Log.write("page: send blocked; viewing \(active) while Notion is on \(current)")
             return
         }
-        if activePageID == nil { activePageID = snapshot.pageID }
+        if activePageID == nil { activePageID = effectiveID }
         let previousPage = lastPageID
         lastPageID = snapshot.pageID
-        root.setFooter(pageID: snapshot.pageID, blockID: snapshot.blockID)
+        lastCollectionID = snapshot.collectionID
+        lastIsCollection = snapshot.isCollection
+        activeBlockID = snapshot.blockID
+        root.setFooter(pageID: effectiveID, blockID: snapshot.blockID)
         let turn = turnCount + 1
 
         // Injection state machine (plan §5.6): first turn for a page, a newer
@@ -1142,7 +1248,7 @@ extension PanelController {
         let declined = injectionOptOut || (snapshot.pageID.map { suppressedPages.contains($0) } ?? false)
         var includeDocument = false
         var pageUpdated = false
-        if !declined, let pageID = snapshot.pageID {
+        if !declined, !snapshot.isCollection, let pageID = snapshot.pageID {
             let injectedAt = injectedPages[pageID]
             let edited = snapshot.lastEdited
             if injectedAt == nil {
@@ -1161,7 +1267,7 @@ extension PanelController {
             root.appendAssistantNotice(L10n.t("notice.schema"))
             Log.write("context: notion.db schema mismatch; document/outline skipped")
         }
-        if snapshot.pageID == nil, snapshot.document == nil {
+        if snapshot.document == nil && (snapshot.pageID == nil || snapshot.isCollection) {
             // Warn once per view instead of on every turn.
             let key = snapshot.title ?? "\u{0}"
             if warnedTitles.insert(key).inserted {
@@ -1179,6 +1285,8 @@ extension PanelController {
         }
         let context = PromptContext(pageTitle: snapshot.title,
                                     pageID: snapshot.pageID,
+                                    collectionID: snapshot.collectionID,
+                                    blockID: snapshot.blockID,
                                     lastEdited: snapshot.lastEdited.map { Int($0 / 1000) },
                                     outline: snapshot.outline,
                                     document: includeDocument ? snapshot.document : nil,
@@ -1205,7 +1313,7 @@ extension PanelController {
                 try await chat.send(prompt: prompt, agent: agent, model: self.modelOverride, title: title)
                 self.turnCount = turn
                 self.injectionOptOut = false
-                if let pageID = snapshot.pageID {
+                if let pageID = snapshot.pageID, !snapshot.isCollection {
                     if declined {
                         self.suppressedPages.insert(pageID)
                     } else if includeDocument {
@@ -1226,7 +1334,7 @@ extension PanelController {
                     }
                 }
                 if let id = self.chat.sessionID {
-                    if let page = snapshot.pageID { self.pageSessionIDs[page] = id }
+                    if let page = effectiveID { self.pageSessionIDs[page] = id }
                     // Keep a title the server already renamed (the event can
                     // beat this bookkeeping step) and stay on the page label.
                     let existing = self.registry.record(id: id)
@@ -1234,7 +1342,7 @@ extension PanelController {
                         id: id,
                         title: existing?.title ?? title,
                         pageTitle: existing?.pageTitle ?? self.lastPageTitle ?? title,
-                        pageID: snapshot.pageID,
+                        pageID: effectiveID,
                         agent: agent,
                         model: self.root.selectedModel?.display,
                         updated: Date().timeIntervalSince1970,
@@ -1244,7 +1352,7 @@ extension PanelController {
                         modelID: (self.modelOverride ?? self.resolvedModel)?.id,
                         modelProvider: (self.modelOverride ?? self.resolvedModel)?.providerID))
                 }
-                Log.write("chat: sent prompt \(prompt.count) chars (document=\(includeDocument), outline=\(snapshot.outline?.count ?? 0), viewport=\(viewport?.count ?? 0), edited=\(snapshot.lastEdited.map { Int($0) } ?? 0))")
+                Log.write("chat: sent prompt \(prompt.count) chars (pageID=\(snapshot.pageID ?? "nil"), collectionID=\(snapshot.collectionID ?? "nil"), blockID=\(snapshot.blockID ?? "nil"), document=\(includeDocument), outline=\(snapshot.outline?.count ?? 0), viewport=\(viewport?.count ?? 0), edited=\(snapshot.lastEdited.map { Int($0) } ?? 0))")
             } catch {
                 self.root.appendAssistantNotice(self.message(for: error), error: true, retry: true)
                 self.root.setStreaming(false)
@@ -1387,7 +1495,8 @@ extension PanelController {
                 let client = try OpenCodeClient()
                 let rows = try await client.mcpStatus(directory: directory)
                 guard let self else { return }
-                let notion = rows.first { $0.name == "notion" }
+                let serverName = self.store.config.mcpServer
+                let notion = rows.first { $0.name == serverName }
                 let healthy = notion?.status == "connected"
                 if healthy {
                     self.mcpWarningShown = false
@@ -1409,13 +1518,15 @@ extension PanelController {
     /// scope=page: each page keeps its own session. Switching pages stops the
     /// current turn, replays the target page's latest session (if any) and
     /// starts a fresh one otherwise.
-    private func switchToPage(_ pageID: String?) {
+    private func switchToPage(_ pageID: String?, isCollection: Bool = false) {
         guard store.config.session.scope == "page" else { return }
         if pageID == activePageID {
             // Title-only change: keep the transcript, refresh the bar.
             if let pageID {
-                root.setFooterPageID(pageID)
-                if suppressedPages.contains(pageID) {
+                root.setFooter(pageID: pageID, blockID: activeBlockID)
+                if isCollection {
+                    root.setContextState(.notInContext)
+                } else if suppressedPages.contains(pageID) {
                     root.setContextState(.suppressed)
                 } else if compactedPages.contains(pageID) {
                     root.setContextState(.compacted)
@@ -1441,14 +1552,14 @@ extension PanelController {
         lastMCPCheck = .distantPast
         guard let pageID else {
             root.clearTranscript()
-            root.setFooterPageID(nil)
+            root.setFooter(pageID: nil, blockID: activeBlockID)
             root.setContextState(.notInContext)
             return
         }
-        root.setFooterPageID(pageID)
+        root.setFooter(pageID: pageID, blockID: activeBlockID)
         guard let sessionID = pageSessionIDs[pageID], let record = registry.record(id: sessionID) else {
             root.clearTranscript()
-            root.setContextState(.willInject)
+            root.setContextState(isCollection ? .notInContext : .willInject)
             Log.write("page: \(pageID) has no session yet")
             return
         }

@@ -86,6 +86,87 @@ public enum AX {
         return frame(window)
     }
 
+    /// Real-time URL of the Notion `AXWebArea` (e.g. `https://app.notion.com/p/...`).
+    /// Takes ~2-3ms and reflects the active page, peek (`?p=`), and `#blockID`
+    /// immediately without waiting for `virtual-state.json` to flush.
+    public static func webAreaURL(pid: pid_t) -> String? {
+        guard let window = focusedWindow(pid: pid),
+              let webArea = findWebArea(in: window),
+              let value = attribute(webArea, kAXURLAttribute as String) else {
+            return nil
+        }
+        if let url = value as? URL { return url.absoluteString }
+        if let str = value as? String, !str.isEmpty { return str }
+        return nil
+    }
+
+    public struct FocusedBlockInfo: Sendable, Equatable {
+        public let selectedText: String?
+        public let blockText: String?
+    }
+
+    /// Passive, read-only AX probe of the active selection or focused Notion
+    /// block. Never posts ⌘C or touches the clipboard.
+    public static func focusedBlockInfo(pid: pid_t) -> FocusedBlockInfo? {
+        let app = AXUIElementCreateApplication(pid)
+        var selectedText: String?
+        var blockText: String?
+
+        let maxContainerHeight = (windowFrame(pid: pid)?.height ?? 1200) * 0.7
+
+        if let focusedRef = attribute(app, kAXFocusedUIElementAttribute as String) {
+            let focused = focusedRef as! AXUIElement
+            if let sel = string(focused, kAXSelectedTextAttribute as String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !sel.isEmpty, sel.count < 20_000 {
+                selectedText = sel
+            }
+            // Walk up at most 4 levels to find the enclosing block AXTextArea.
+            var current: AXUIElement? = focused
+            var steps = 0
+            while let el = current, steps < 4 {
+                steps += 1
+                if role(el) == "AXTextArea" {
+                    let roleDesc = string(el, kAXRoleDescriptionAttribute as String) ?? ""
+                    let title = string(el, kAXTitleAttribute as String) ?? ""
+                    let desc = string(el, kAXDescriptionAttribute as String) ?? ""
+                    let isIgnored = roleDesc == "page title"
+                        || roleDesc == "editor"
+                        || title.contains("comment")
+                        || desc.contains("comment")
+                    let f = frame(el)
+                    let sizeOK = f.map { $0.height <= maxContainerHeight && $0.width >= 60 } ?? true
+                    if !isIgnored, sizeOK,
+                       let val = string(el, kAXValueAttribute as String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !val.isEmpty, val.count < 20_000 {
+                        blockText = val
+                    }
+                    break
+                }
+                if let parent = attribute(el, kAXParentAttribute as String) {
+                    current = (parent as! AXUIElement)
+                } else {
+                    break
+                }
+            }
+        }
+
+        // Cross-block selections can live on AXWebArea even when the focused
+        // element is the outer editor container.
+        if selectedText == nil,
+           let window = focusedWindow(pid: pid),
+           let webArea = findWebArea(in: window),
+           let sel = string(webArea, kAXSelectedTextAttribute as String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !sel.isEmpty, sel.count < 20_000 {
+            selectedText = sel
+        }
+
+        if selectedText == nil && blockText == nil { return nil }
+        return FocusedBlockInfo(selectedText: selectedText, blockText: blockText)
+    }
+
     /// All window elements of a process, used to subscribe to move/resize.
     public static func windowElements(pid: pid_t) -> [AXUIElement] {
         let app = AXUIElementCreateApplication(pid)

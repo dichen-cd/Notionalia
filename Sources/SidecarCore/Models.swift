@@ -31,11 +31,13 @@ public struct Identity: Codable {
     public var warnings: [String]
     /// Set when the window shows a database (collection) rather than a page.
     public var collectionID: String?
+    /// Set when the active URL includes a `#<blockID>` fragment.
+    public var urlBlockID: String?
 
     public init(pageID: String? = nil, title: String? = nil, spaceID: String? = nil,
                 userID: String? = nil, windowTitle: String? = nil,
                 source: String = "none", confidence: String = "low", warnings: [String] = [],
-                collectionID: String? = nil) {
+                collectionID: String? = nil, urlBlockID: String? = nil) {
         self.pageID = pageID
         self.title = title
         self.spaceID = spaceID
@@ -45,6 +47,7 @@ public struct Identity: Codable {
         self.confidence = confidence
         self.warnings = warnings
         self.collectionID = collectionID
+        self.urlBlockID = urlBlockID
     }
 }
 
@@ -156,6 +159,7 @@ public struct Block {
     public let format: String?
     public let content: String?
     public let parentID: String?
+    public let collectionID: String?
     public let lastEdited: Double
 }
 

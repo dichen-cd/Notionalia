@@ -81,6 +81,8 @@ public struct AttachmentContext: Sendable {
 public struct PromptContext: Sendable {
     public var pageTitle: String?
     public var pageID: String?
+    public var collectionID: String?
+    public var blockID: String?
     public var lastEdited: Int?
     public var outline: String?
     public var document: String?
@@ -89,13 +91,17 @@ public struct PromptContext: Sendable {
     public var attachments: [AttachmentContext]
     public var documentIsPartial: Bool
 
-    public init(pageTitle: String? = nil, pageID: String? = nil, lastEdited: Int? = nil,
+    public init(pageTitle: String? = nil, pageID: String? = nil,
+                collectionID: String? = nil, blockID: String? = nil,
+                lastEdited: Int? = nil,
                 outline: String? = nil, document: String? = nil, viewport: String? = nil,
                 selection: SelectionContext? = nil,
                 attachments: [AttachmentContext] = [],
                 documentIsPartial: Bool = false) {
         self.pageTitle = pageTitle
         self.pageID = pageID
+        self.collectionID = collectionID
+        self.blockID = blockID
         self.lastEdited = lastEdited
         self.outline = outline
         self.document = document
@@ -125,7 +131,20 @@ public enum PromptBuilder {
         var page = [String]()
         if let title = context.pageTitle, !title.isEmpty { page.append("title: \(title)") }
         if let id = context.pageID, !id.isEmpty { page.append("pageID: \(id)") }
+        if let collID = context.collectionID, !collID.isEmpty {
+            page.append("collectionID: \(collID)")
+            page.append("dataSourceURL: collection://\(collID)")
+        }
+        if let blockID = context.blockID, !blockID.isEmpty,
+           context.selection?.blockID == nil {
+            page.append("blockID: \(blockID)")
+        }
         if let edited = context.lastEdited { page.append("lastEdited: \(edited)") }
+        if context.collectionID != nil {
+            page.append("note: database view; use notion-fetch with pageID or notion-query-data-sources with dataSourceURL instead of notion-search")
+        } else if let id = context.pageID, !id.isEmpty, context.document == nil {
+            page.append("note: use notion-fetch with pageID instead of notion-search if you need the page content")
+        }
         if !page.isEmpty { sections.append("[page]\n" + page.joined(separator: "\n")) }
 
         if let outline = context.outline, !outline.isEmpty {

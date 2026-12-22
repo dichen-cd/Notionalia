@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import CoreGraphics
+import SQLite3
 import SidecarCore
 
 // A dependency-free check runner: the Command Line Tools toolchain ships
@@ -278,6 +279,174 @@ equal("title without separator",
 check("empty title is nil", IdentityResolver.pageTitle(fromWindowTitle: " | workspace") == nil)
 check("nil title is nil", IdentityResolver.pageTitle(fromWindowTitle: nil) == nil)
 
+print("== notion URL parsing ==")
+equal("bare /p/ workspace URL",
+      VirtualState.pageID(fromURL: "https://app.notion.com/p/dichen/43d96060b89b80cd8b27e70d0e75d142"),
+      "43d96060-b89b-80cd-8b27-e70d0e75d142")
+equal("slugged URL",
+      VirtualState.pageID(fromURL: "https://app.notion.com/p/dichen/F-ma-bf0743c716b0411bbc3fce027ec638c8"),
+      "bf0743c7-16b0-411b-bc3f-ce027ec638c8")
+equal("long slugged URL",
+      VirtualState.pageID(fromURL: "https://app.notion.com/p/dichen/Asymptotic-analyses-43c96060b89b81309ef6efda058c9615"),
+      "43c96060-b89b-8130-9ef6-efda058c9615")
+equal("database view URL with ?v=",
+      VirtualState.pageID(fromURL: "https://app.notion.com/p/dichen/35296060b89b8051bb9ede794ee64144?v=35296060b89b80368889000c5106df28"),
+      "35296060-b89b-8051-bb9e-de794ee64144")
+equal("peek URL prefers ?p=",
+      VirtualState.pageID(fromURL: "https://app.notion.com/p/dichen/35296060b89b8051bb9ede794ee64144?v=35296060b89b80368889000c5106df28&p=43d96060b89b80cd8b27e70d0e75d142&pm=s"),
+      "43d96060-b89b-80cd-8b27-e70d0e75d142")
+equal("block fragment extracted",
+      VirtualState.blockID(fromURL: "https://app.notion.com/p/dichen/43d96060b89b80cd8b27e70d0e75d142#c47e9d021a6b4f589e307b2d5c8a1f64"),
+      "c47e9d02-1a6b-4f58-9e30-7b2d5c8a1f64")
+check("chat URL is ignored",
+      VirtualState.pageID(fromURL: "https://app.notion.com/chat?t=3f396060b89b807092c200a97128ecad&spaceId=67b8149f-309b-4c81-8f8e-6d4c37b7bb12") == nil)
+
+print("== identity & block resolver (synthetic notion.db) ==")
+do {
+    let dbURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("notionalia-check-\(UUID().uuidString).db")
+    defer { try? FileManager.default.removeItem(at: dbURL) }
+
+    var handle: OpaquePointer?
+    let opened = sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK
+    check("synthetic sqlite db created", opened)
+    if opened, let handle {
+        let schema = """
+        PRAGMA user_version = 134;
+        CREATE TABLE block (
+            id TEXT, type TEXT, space_id TEXT, meta_user_id TEXT,
+            properties TEXT, format TEXT, content TEXT, parent_id TEXT,
+            collection_id TEXT, last_edited_time REAL, alive INTEGER
+        );
+        CREATE TABLE collection (
+            id TEXT, name TEXT, parent_id TEXT, alive INTEGER
+        );
+        INSERT INTO block VALUES (
+            '43d96060-b89b-80cd-8b27-e70d0e75d142', 'page', 'sp1', 'u1',
+            '{"title":[["‣",[["d",{"type":"date","start_date":"2026-12-21","date_format":"relative"}]]],[" "]]}',
+            NULL, '["b1111111-1111-1111-1111-111111111111","b2222222-2222-2222-2222-222222222222"]',
+            '35296060-b89b-8057-acd5-000baba92a1f', NULL, 1797823226000, 1
+        );
+        INSERT INTO block VALUES (
+            'b1111111-1111-1111-1111-111111111111', 'text', 'sp1', 'u1',
+            '{"title":[["Shared line on page one"]]}', NULL, NULL,
+            '43d96060-b89b-80cd-8b27-e70d0e75d142', NULL, 1797823226000, 1
+        );
+        INSERT INTO block VALUES (
+            'b2222222-2222-2222-2222-222222222222', 'text', 'sp1', 'u1',
+            '{"title":[["Second paragraph on yesterday page"]]}', NULL, NULL,
+            '43d96060-b89b-80cd-8b27-e70d0e75d142', NULL, 1797823226000, 1
+        );
+        INSERT INTO block VALUES (
+            '99999999-9999-9999-9999-999999999999', 'page', 'sp1', 'u1',
+            '{"title":[["Other Page"]]}', NULL, '["b3333333-3333-3333-3333-333333333333"]',
+            'sp1', NULL, 1797823226000, 1
+        );
+        INSERT INTO block VALUES (
+            'b3333333-3333-3333-3333-333333333333', 'text', 'sp1', 'u1',
+            '{"title":[["Shared line on page one"]]}', NULL, NULL,
+            '99999999-9999-9999-9999-999999999999', NULL, 1797823226000, 1
+        );
+        INSERT INTO block VALUES (
+            '015ff035-5c89-4d88-b6ff-9a2ac9a7fc2e', 'collection_view_page', 'sp1', 'u1',
+            '{"title":[["Conspiracy of Sisyphus"]]}', NULL, NULL, 'sp1',
+            '33f8f6ca-1c15-4c15-b133-c58d64bcfc4c', 1797823226000, 1
+        );
+        INSERT INTO collection VALUES (
+            '33f8f6ca-1c15-4c15-b133-c58d64bcfc4c', '[["Conspiracy of Sisyphus"]]',
+            '015ff035-5c89-4d88-b6ff-9a2ac9a7fc2e', 1
+        );
+        INSERT INTO block VALUES (
+            '41796060-b89b-81bf-85bb-d2f969c997f8', 'collection_view_page', 'sp1', 'u1',
+            '{"title":[["Memories"]]}', NULL, NULL, 'sp1',
+            '41796060-b89b-8103-b65b-000b5b510a6d', 1797823226000, 1
+        );
+        INSERT INTO collection VALUES (
+            '40396060-b89b-8107-906e-000bfdbfd921', '[["Memories"]]',
+            '40396060-b89b-817a-9d10-f2352c191831', 1
+        );
+        INSERT INTO collection VALUES (
+            '41796060-b89b-8103-b65b-000b5b510a6d', '[["Memories"]]',
+            '41796060-b89b-81bf-85bb-d2f969c997f8', 1
+        );
+        """
+        sqlite3_exec(handle, schema, nil, nil, nil)
+        sqlite3_close(handle)
+
+        if let store = try? BlockStore(databasePath: dbURL.path, userID: "u1") {
+            let tab = VirtualTab(id: "t1",
+                                 url: "https://app.notion.com/p/dichen/43d96060b89b80cd8b27e70d0e75d142",
+                                 title: "@Yesterday ", isLoaded: true)
+            let virtual = VirtualState(spaceID: "sp1", userID: "u1", activeTabID: "t1", tabs: [tab])
+
+            // 1. AX URL resolves @Yesterday immediately with high confidence.
+            let axRes = IdentityResolver.resolve(
+                windowTitle: "@Yesterday  | Di - Personal",
+                windowURL: "https://app.notion.com/p/dichen/43d96060b89b80cd8b27e70d0e75d142#b1111111111111111111111111111111",
+                virtual: virtual, store: store)
+            equal("ax-url resolves @Yesterday pageID", axRes.pageID, "43d96060-b89b-80cd-8b27-e70d0e75d142")
+            equal("ax-url extracts urlBlockID", axRes.urlBlockID, "b1111111-1111-1111-1111-111111111111")
+            equal("ax-url source", axRes.source, "ax-url")
+
+            // 2. Virtual state tab title matches @Yesterday even without AX URL.
+            let vsRes = IdentityResolver.resolve(
+                windowTitle: "@Yesterday  | Di - Personal",
+                windowURL: nil, virtual: virtual, store: store)
+            equal("virtual-state tab resolves @Yesterday", vsRes.pageID, "43d96060-b89b-80cd-8b27-e70d0e75d142")
+
+            // 3. Relative date fallback works when neither AX URL nor virtual state is available.
+            var comps = DateComponents(); comps.year = 2026; comps.month = 12; comps.day = 22; comps.hour = 12
+            let dec22 = Calendar.current.date(from: comps)!
+            let dateRes = IdentityResolver.resolve(
+                windowTitle: "@Yesterday | Di - Personal",
+                windowURL: nil, virtual: nil, store: store, now: dec22)
+            equal("relative-date fallback resolves @Yesterday", dateRes.pageID, "43d96060-b89b-80cd-8b27-e70d0e75d142")
+
+            // 4. Side/center peek URL resolves peeked page over database.
+            let peekRes = IdentityResolver.resolve(
+                windowTitle: "Conspiracy of Sisyphus | Di - Personal",
+                windowURL: "https://app.notion.com/p/dichen/015ff0355c894d88b6ff9a2ac9a7fc2e?v=abc&p=43d96060b89b80cd8b27e70d0e75d142&pm=s",
+                virtual: nil, store: store)
+            equal("peek resolves peek pageID", peekRes.pageID, "43d96060-b89b-80cd-8b27-e70d0e75d142")
+            equal("peek source", peekRes.source, "ax-url-peek")
+            check("peek is not marked as collection", peekRes.collectionID == nil)
+
+            // 5. Full-page database preserves BOTH collection_view_page pageID and collectionID.
+            let dbRes = IdentityResolver.resolve(
+                windowTitle: "Conspiracy of Sisyphus | Di - Personal",
+                windowURL: "https://app.notion.com/p/dichen/015ff0355c894d88b6ff9a2ac9a7fc2e?v=abc",
+                virtual: nil, store: store)
+            equal("database pageID preserved", dbRes.pageID, "015ff035-5c89-4d88-b6ff-9a2ac9a7fc2e")
+            equal("database collectionID preserved", dbRes.collectionID, "33f8f6ca-1c15-4c15-b133-c58d64bcfc4c")
+
+            // 6. Duplicate collection name ("Memories") still resolves full-page database.
+            let dupColl = IdentityResolver.resolve(
+                windowTitle: "Memories | Di - Personal",
+                windowURL: nil, virtual: nil, store: store)
+            equal("duplicate collection picks full-page db", dupColl.pageID, "41796060-b89b-81bf-85bb-d2f969c997f8")
+            equal("duplicate collection ID", dupColl.collectionID, "41796060-b89b-8103-b65b-000b5b510a6d")
+
+            // 7. Page-scoped BlockResolver disambiguates duplicate text across pages.
+            let scoped = BlockResolver.resolve(
+                selection: "Shared line on page one",
+                pageID: "43d96060-b89b-80cd-8b27-e70d0e75d142",
+                store: store)
+            equal("page-scoped block match picks current page", scoped.blockID, "b1111111-1111-1111-1111-111111111111")
+            equal("page-scoped block match confidence", scoped.confidence, "high")
+
+            // 8. Multi-block selection resolves first block and flags spansMultipleBlocks.
+            let multi = BlockResolver.resolve(
+                selection: "Shared line on page one\nSecond paragraph on yesterday page",
+                pageID: "43d96060-b89b-80cd-8b27-e70d0e75d142",
+                store: store)
+            equal("multi-block selection finds start block", multi.blockID, "b1111111-1111-1111-1111-111111111111")
+            check("multi-block sets spansMultipleBlocks", multi.spansMultipleBlocks)
+        } else {
+            check("synthetic BlockStore opened", false)
+        }
+    }
+}
+
 // MARK: - Panel visibility
 
 print("== panel visibility ==")
@@ -411,6 +580,16 @@ check("outline layer", layeredPrompt.contains("[outline]\nH1 Title · b1"))
 check("viewport layer", layeredPrompt.contains("[viewport]\nvisible lines"))
 check("last edited seconds", layeredPrompt.contains("lastEdited: 1782978155"))
 check("no document layer", !layeredPrompt.contains("[document]"))
+check("fetch hint when document omitted", layeredPrompt.contains("notion-fetch with pageID"))
+
+let dbContext = PromptContext(pageTitle: "Tasks", pageID: "db-page-1",
+                              collectionID: "coll-1", blockID: "blk-9")
+let dbPrompt = PromptBuilder.build(context: dbContext, userText: "list open")
+check("database prompt carries pageID", dbPrompt.contains("pageID: db-page-1"))
+check("database prompt carries collectionID", dbPrompt.contains("collectionID: coll-1"))
+check("database prompt carries dataSourceURL", dbPrompt.contains("dataSourceURL: collection://coll-1"))
+check("standalone blockID included in [page]", dbPrompt.contains("blockID: blk-9"))
+check("database prompt hints query-data-sources", dbPrompt.contains("notion-query-data-sources"))
 equal("history strips context layers",
       PromptBuilder.visibleUserText("[page]\ntitle: X\n\n[user]\nhello"), "hello")
 equal("history leaves plain text alone",

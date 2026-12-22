@@ -4,12 +4,13 @@ import SidecarCore
 /// Reads the page identity, outline, document and selection for one prompt.
 ///
 /// `notion.db` is opened read-only through `BlockStore`; the store is loaded on
-/// first use because the 2,969-page index costs ~200 ms. All calls happen on the
-/// main thread, right before a send, where that pause is invisible.
+/// first use and automatically refreshed whenever `notion.db` or its WAL
+/// changes on disk, so newly created or edited pages/blocks are never missed.
 @MainActor
 final class NotionContext {
     struct Snapshot {
         var pageID: String?
+        var collectionID: String?
         var title: String?
         var document: String?
         var outline: String?
@@ -24,27 +25,37 @@ final class NotionContext {
 
     struct IdentitySummary: Sendable {
         let pageID: String?
+        let collectionID: String?
+        let urlBlockID: String?
         let title: String?
         let isCollection: Bool
         let lastEdited: Double?
+        let cachedInStore: Bool
     }
 
     /// Identity-only resolution for the header/footer, run off the main thread
     /// so the ~200 ms index load never stalls the panel. Each call owns its
     /// `BlockStore`; the send path keeps its own instance.
-    nonisolated static func resolveIdentity(windowTitle: String?) -> IdentitySummary? {
+    nonisolated static func resolveIdentity(windowTitle: String?,
+                                            windowURL: String? = nil) -> IdentitySummary? {
         let virtual = VirtualState.load()
         guard let store = try? BlockStore(userID: virtual?.userID) else { return nil }
         let identity = IdentityResolver.resolve(windowTitle: windowTitle,
+                                                windowURL: windowURL,
                                                 virtual: virtual,
                                                 store: store)
+        let inStore = identity.pageID.map { store.block($0) != nil } ?? false
         return IdentitySummary(pageID: identity.pageID,
+                               collectionID: identity.collectionID,
+                               urlBlockID: identity.urlBlockID,
                                title: identity.title,
                                isCollection: identity.collectionID != nil,
-                               lastEdited: identity.pageID.flatMap { store.block($0)?.lastEdited })
+                               lastEdited: identity.pageID.flatMap { store.block($0)?.lastEdited },
+                               cachedInStore: inStore)
     }
 
     private var store: BlockStore?
+    private var storeFingerprint: String?
     private var loadError: String?
 
     /// Load the index once, on the main thread, so identity and the first send
@@ -53,18 +64,53 @@ final class NotionContext {
         prepare()
     }
 
+    /// Reloads `notion.db` if the main database file or its WAL changed on disk.
+    func reloadIfNeeded() {
+        let current = BlockStore.databaseFingerprint()
+        if store != nil, current != nil, current == storeFingerprint {
+            return
+        }
+        loadError = nil
+        store = nil
+        prepare()
+    }
+
     /// Identity from the warm store. Nil when the store could not be loaded;
     /// callers fall back to a fresh background index for newly created pages.
-    func identity(windowTitle: String?) -> IdentitySummary? {
+    func identity(windowTitle: String?, windowURL: String? = nil) -> IdentitySummary? {
         guard let store else { return nil }
         let virtual = VirtualState.load()
         let identity = IdentityResolver.resolve(windowTitle: windowTitle,
+                                                windowURL: windowURL,
                                                 virtual: virtual,
                                                 store: store)
+        let inStore = identity.pageID.map { store.block($0) != nil } ?? false
         return IdentitySummary(pageID: identity.pageID,
+                               collectionID: identity.collectionID,
+                               urlBlockID: identity.urlBlockID,
                                title: identity.title,
                                isCollection: identity.collectionID != nil,
-                               lastEdited: identity.pageID.flatMap { store.block($0)?.lastEdited })
+                               lastEdited: identity.pageID.flatMap { store.block($0)?.lastEdited },
+                               cachedInStore: inStore)
+    }
+
+    /// Fast block lookup from the warm store (page-scoped when `pageID` is known).
+    func resolveBlockID(text: String, pageID: String?, refreshIfMissing: Bool = false) -> ResolvedBlock? {
+        if let pageID, store?.block(pageID) == nil {
+            reloadIfNeeded()
+        }
+        guard let store else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return nil }
+        let result = BlockResolver.resolve(selection: trimmed, pageID: pageID, store: store)
+        if result.blockID == nil, refreshIfMissing {
+            let before = storeFingerprint
+            reloadIfNeeded()
+            if storeFingerprint != before, let refreshed = self.store {
+                return BlockResolver.resolve(selection: trimmed, pageID: pageID, store: refreshed)
+            }
+        }
+        return result
     }
 
     struct AttachmentDocument {
@@ -75,7 +121,7 @@ final class NotionContext {
     }
 
     func attachment(pageID: String, maxChars: Int) -> AttachmentDocument? {
-        prepare()
+        reloadIfNeeded()
         guard let store, let block = store.block(pageID) else { return nil }
         let rendered = MarkdownRenderer(store: store, maxChars: maxChars).render(pageID: pageID)
         guard !rendered.markdown.isEmpty else { return nil }
@@ -87,7 +133,7 @@ final class NotionContext {
 
     /// Page search for @-mentions: title substring, current user's pages only.
     func searchPages(_ query: String, limit: Int = 20) -> [(id: String, title: String)] {
-        prepare()
+        reloadIfNeeded()
         guard let store else { return [] }
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var results: [(String, String)] = []
@@ -110,7 +156,9 @@ final class NotionContext {
     private func prepare() {
         guard store == nil, loadError == nil else { return }
         do {
+            let fingerprint = BlockStore.databaseFingerprint()
             store = try BlockStore(userID: VirtualState.load()?.userID)
+            storeFingerprint = fingerprint
             if let store {
                 Log.write("context: notion.db index loaded in \(Int(store.loadMS)) ms")
             }
@@ -120,29 +168,35 @@ final class NotionContext {
         }
     }
 
-    func snapshot(windowTitle: String?, selection: String?, viewport: String?,
-                  maxDocumentChars: Int) -> Snapshot {
-        prepare()
+    func snapshot(windowTitle: String?, windowURL: String? = nil,
+                  selection: String?, focusedBlockText: String? = nil,
+                  viewport: String?, maxDocumentChars: Int) -> Snapshot {
+        reloadIfNeeded()
         let fallbackTitle = IdentityResolver.pageTitle(fromWindowTitle: windowTitle)
         guard let store else {
-            return Snapshot(pageID: nil, title: fallbackTitle, document: nil, outline: nil,
+            let parsedURL = windowURL.flatMap(VirtualState.parseURL)
+            return Snapshot(pageID: parsedURL?.pageID, collectionID: nil,
+                            title: fallbackTitle, document: nil, outline: nil,
                             truncated: false, lastEdited: nil,
-                            selection: selection.map { SelectionContext(text: $0) }, blockID: nil,
+                            selection: selection.map { SelectionContext(text: $0) },
+                            blockID: parsedURL?.blockID,
                             isCollection: false, schemaMismatch: false,
                             warnings: ["notion.db unavailable"])
         }
 
         let identity = IdentityResolver.resolve(windowTitle: windowTitle,
+                                                windowURL: windowURL,
                                                 virtual: VirtualState.load(),
                                                 store: store)
         let expected = ProcessInfo.processInfo.environment["NOTIONALIA_EXPECT_SCHEMA"]
             .flatMap(Int.init) ?? BlockStore.supportedSchemaVersion
         let schemaMismatch = store.schemaVersion != expected
+        let isCollection = identity.collectionID != nil
         var document: String?
         var outline: String?
         var truncated = false
         var lastEdited: Double?
-        if let pageID = identity.pageID, !schemaMismatch {
+        if let pageID = identity.pageID, !isCollection, !schemaMismatch {
             outline = MarkdownRenderer(store: store).outline(pageID: pageID)
             let rendered = MarkdownRenderer(store: store, maxChars: maxDocumentChars).render(pageID: pageID)
             document = rendered.markdown.isEmpty ? nil : rendered.markdown
@@ -153,15 +207,29 @@ final class NotionContext {
         var selectionContext: SelectionContext?
         var blockID: String?
         if let selection, !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let resolved = BlockResolver.resolve(selection: selection, store: store)
+            let resolved = BlockResolver.resolve(selection: selection,
+                                                 pageID: identity.pageID,
+                                                 store: store)
             blockID = resolved.blockID
             selectionContext = SelectionContext(text: selection,
                                                 blockID: resolved.blockID,
                                                 confidence: resolved.confidence,
-                                                spansMultipleBlocks: false)
+                                                spansMultipleBlocks: resolved.spansMultipleBlocks)
+        }
+        if blockID == nil, let urlBlock = identity.urlBlockID {
+            blockID = urlBlock
+        }
+        if blockID == nil,
+           let focusedBlockText,
+           !focusedBlockText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let resolved = BlockResolver.resolve(selection: focusedBlockText,
+                                                 pageID: identity.pageID,
+                                                 store: store)
+            blockID = resolved.blockID
         }
 
         return Snapshot(pageID: identity.pageID,
+                        collectionID: identity.collectionID,
                         title: identity.title ?? fallbackTitle,
                         document: document,
                         outline: outline,
@@ -169,7 +237,7 @@ final class NotionContext {
                         lastEdited: lastEdited,
                         selection: selectionContext,
                         blockID: blockID,
-                        isCollection: identity.collectionID != nil,
+                        isCollection: isCollection,
                         schemaMismatch: schemaMismatch,
                         warnings: identity.warnings)
     }
