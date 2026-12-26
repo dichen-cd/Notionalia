@@ -1442,7 +1442,7 @@ extension PanelController {
         root.showPagePicker(
             onQuery: { [weak self] query in
                 (self?.notion.searchPages(query) ?? []).map {
-                    PagePickerViewController.Page(id: $0.id, title: $0.title)
+                    PagePickerViewController.Page(id: $0.id, title: $0.title, isDatabase: $0.isDatabase)
                 }
             },
             onPick: { [weak self] page in

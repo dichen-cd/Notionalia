@@ -159,8 +159,31 @@ public struct Block {
     public let format: String?
     public let content: String?
     public let parentID: String?
+    public let parentTable: String?
     public let collectionID: String?
     public let lastEdited: Double
+    public let isTemplate: Bool
+    public let isArchivedOrTrashed: Bool
+
+    public init(id: String, type: String, spaceID: String, metaUserID: String,
+                properties: String?, format: String?, content: String?,
+                parentID: String?, parentTable: String? = nil,
+                collectionID: String?, lastEdited: Double,
+                isTemplate: Bool = false, isArchivedOrTrashed: Bool = false) {
+        self.id = id
+        self.type = type
+        self.spaceID = spaceID
+        self.metaUserID = metaUserID
+        self.properties = properties
+        self.format = format
+        self.content = content
+        self.parentID = parentID
+        self.parentTable = parentTable
+        self.collectionID = collectionID
+        self.lastEdited = lastEdited
+        self.isTemplate = isTemplate
+        self.isArchivedOrTrashed = isArchivedOrTrashed
+    }
 }
 
 public struct RenderedDocument {

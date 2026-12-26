@@ -118,9 +118,7 @@ if opts.dictionary {
     do {
         let virtual = VirtualState.load()
         let store = try BlockStore(userID: virtual?.userID)
-        let pages = store.blocks.values.filter { $0.type == "page" }
-            .map { ["id": $0.id, "title": store.titleText(of: $0)] }
-            .sorted { ($0["title"] ?? "") < ($1["title"] ?? "") }
+        let pages = store.searchablePages.map { ["id": $0.id, "title": $0.title] }
         print(jsonString(pages, pretty: opts.pretty))
     } catch {
         FileHandle.standardError.write(Data("dictionary failed: \(error)\n".utf8))

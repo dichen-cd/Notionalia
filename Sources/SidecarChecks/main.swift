@@ -766,6 +766,157 @@ check("attached page id", attachedPrompt.contains("--- 1. Cloudflare (pg-2) (par
 check("attached markdown", attachedPrompt.contains("# Extra"))
 check("attached before user", attachedPrompt.range(of: "[attached]")!.lowerBound < attachedPrompt.range(of: "[user]")!.lowerBound)
 
+print("== page picker search & filtering ==")
+do {
+    let dbURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("notionalia-page-search-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: dbURL) }
+
+    var handle: OpaquePointer?
+    let opened = sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK
+    check("page search synthetic sqlite db created", opened)
+    if opened, let handle {
+        var sql = """
+        PRAGMA user_version = 134;
+        CREATE TABLE block (
+            id TEXT, type TEXT, space_id TEXT, meta_user_id TEXT,
+            properties TEXT, format TEXT, content TEXT, parent_id TEXT,
+            parent_table TEXT, collection_id TEXT, last_edited_time REAL,
+            is_template INTEGER, archived_time INTEGER, moved_to_trash_time INTEGER,
+            alive INTEGER
+        );
+        CREATE TABLE collection (
+            id TEXT, name TEXT, parent_id TEXT, schema TEXT, alive INTEGER
+        );
+        -- Orphan Notion AI chat prompt (must be excluded)
+        INSERT INTO block VALUES (
+            'ai-prompt-1', 'page', 'sp1', 'u1',
+            '{"title":[["请帮我检查一下 Project Alpha 的路由器设置为什么不行"]]}',
+            NULL, NULL, '00000000-0000-0000-0000-000000000000', 'block', NULL,
+            9000000000000, 0, NULL, NULL, 1
+        );
+        -- Workflow instruction page (must be excluded)
+        INSERT INTO block VALUES (
+            'wf-page-1', 'page', 'sp1', 'u1',
+            '{"title":[["Project Workflow Instructions"]]}',
+            NULL, NULL, 'wf-parent-1', 'workflow', NULL,
+            8900000000000, 0, NULL, NULL, 1
+        );
+        -- Database template page (must be excluded)
+        INSERT INTO block VALUES (
+            'tpl-page-1', 'page', 'sp1', 'u1',
+            '{"title":[["Project Template"]]}',
+            NULL, NULL, 'coll-1', 'collection', NULL,
+            8800000000000, 1, NULL, NULL, 1
+        );
+        -- Archived and trashed pages (must be excluded)
+        INSERT INTO block VALUES (
+            'arch-page-1', 'page', 'sp1', 'u1',
+            '{"title":[["Project Archived"]]}',
+            NULL, NULL, 'sp1', 'space', NULL,
+            8700000000000, 0, 1790000000000, NULL, 1
+        );
+        INSERT INTO block VALUES (
+            'trash-page-1', 'page', 'sp1', 'u1',
+            '{"title":[["Project Trashed"]]}',
+            NULL, NULL, 'sp1', 'space', NULL,
+            8600000000000, 0, NULL, 1790000000000, 1
+        );
+        -- Linked-view-only shell without collection_id (must be excluded)
+        INSERT INTO block VALUES (
+            'shell-cvp-1', 'collection_view_page', 'sp1', 'u1',
+            '{"title":[["Project Home Views"]]}',
+            NULL, NULL, 'sp1', 'space', NULL,
+            8500000000000, 0, NULL, NULL, 1
+        );
+        -- Full-page database whose live collection.name supersedes stale block.properties.title
+        INSERT INTO block VALUES (
+            'cvp-real-1', 'collection_view_page', 'sp1', 'u1',
+            '{"title":[["Old DB Title"]]}',
+            NULL, NULL, 'sp1', 'space', 'coll-db-1',
+            5000000000000, 0, NULL, NULL, 1
+        );
+        INSERT INTO collection VALUES (
+            'coll-db-1', '[["揪心的玩笑与漫长的白日梦"]]', 'cvp-real-1',
+            '{"title":{"name":"Name","type":"title"}}', 1
+        );
+        -- Real pages for ranking tests
+        INSERT INTO block VALUES (
+            'pg-exact', 'page', 'sp1', 'u1',
+            '{"title":[["Project"]]}',
+            NULL, NULL, 'sp1', 'space', NULL,
+            1000000000000, 0, NULL, NULL, 1
+        );
+        INSERT INTO block VALUES (
+            'pg-prefix-new', 'page', 'sp1', 'u1',
+            '{"title":[["Project Alpha: Spec"]]}',
+            NULL, NULL, 'sp1', 'space', NULL,
+            4000000000000, 0, NULL, NULL, 1
+        );
+        INSERT INTO block VALUES (
+            'pg-multiline', 'page', 'sp1', 'u1',
+            '{"title":[["Line One\\nLine Two"]]}',
+            NULL, NULL, 'coll-db-1', 'collection', NULL,
+            3000000000000, 0, NULL, NULL, 1
+        );
+        """
+        // Add 25 older pages containing "project" to verify we never drop exact/prefix matches via premature limit break.
+        for i in 1...25 {
+            sql += """
+            INSERT INTO block VALUES (
+                'pg-filler-\(i)', 'page', 'sp1', 'u1',
+                '{"title":[["Misc note about project #\(i)"]]}',
+                NULL, NULL, 'sp1', 'space', NULL,
+                \(2000000000000 + i * 1000), 0, NULL, NULL, 1
+            );
+            """
+        }
+        sqlite3_exec(handle, sql, nil, nil, nil)
+        sqlite3_close(handle)
+
+        if let store = try? BlockStore(databasePath: dbURL.path, userID: "u1") {
+            let allIDs = Set(store.searchablePages.map(\.id))
+            check("excludes null-UUID Notion AI prompt", !allIDs.contains("ai-prompt-1"))
+            check("excludes workflow page", !allIDs.contains("wf-page-1"))
+            check("excludes template page", !allIDs.contains("tpl-page-1"))
+            check("excludes archived page", !allIDs.contains("arch-page-1"))
+            check("excludes trashed page", !allIDs.contains("trash-page-1"))
+            check("excludes collection_view_page without collection_id", !allIDs.contains("shell-cvp-1"))
+            check("includes full-page database with collection_id", allIDs.contains("cvp-real-1"))
+
+            // Empty query returns most recently edited real pages/databases first.
+            let recent = store.searchPages(query: "", limit: 3)
+            equal("empty query top-1 is newest database", recent.first?.id, "cvp-real-1")
+            equal("database prefers live collection.name", recent.first?.title, "揪心的玩笑与漫长的白日梦")
+            equal("database flag set on collection_view_page", recent.first?.isDatabase, true)
+            equal("empty query top-2 is next newest page", recent.dropFirst().first?.id, "pg-prefix-new")
+            equal("multiline page title flattened", recent.dropFirst(2).first?.title, "Line One Line Two")
+
+            // Search ranking evaluates all >25 matches before slicing: exact > prefix > substring.
+            let ranked = store.searchPages(query: "project", limit: 10)
+            equal("exact match ranked first despite 25+ matches", ranked.first?.id, "pg-exact")
+            equal("prefix match ranked second", ranked.dropFirst().first?.id, "pg-prefix-new")
+            check("no excluded rows in search results",
+                  ranked.allSatisfy { !["ai-prompt-1", "wf-page-1", "tpl-page-1", "arch-page-1", "trash-page-1", "shell-cvp-1"].contains($0.id) })
+
+            // Multi-token search matches across separated words.
+            let multi = store.searchPages(query: "alpha spec", limit: 10)
+            equal("multi-token query matches page", multi.first?.id, "pg-prefix-new")
+
+            // Full-page database searchable by Chinese title.
+            let zh = store.searchPages(query: "揪心", limit: 10)
+            equal("database searchable by title", zh.first?.id, "cvp-real-1")
+
+            // searchLocal also excludes orphan AI prompts and workflow rows.
+            let localHits = store.searchLocal(query: "project", limit: 20)
+            check("searchLocal excludes AI prompt", !localHits.contains(where: { $0.pageID == "ai-prompt-1" }))
+            check("searchLocal excludes workflow", !localHits.contains(where: { $0.pageID == "wf-page-1" }))
+        } else {
+            check("page search synthetic store loaded", false)
+        }
+    }
+}
+
 // MARK: - Summary
 
 print("")

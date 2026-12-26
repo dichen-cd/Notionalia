@@ -6,6 +6,13 @@ final class PagePickerViewController: NSViewController, NSTableViewDataSource,
     struct Page {
         let id: String
         let title: String
+        let isDatabase: Bool
+
+        init(id: String, title: String, isDatabase: Bool = false) {
+            self.id = id
+            self.title = title
+            self.isDatabase = isDatabase
+        }
     }
 
     var onQuery: ((String) -> [Page])?
@@ -96,16 +103,32 @@ final class PagePickerViewController: NSViewController, NSTableViewDataSource,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?,
                    row: Int) -> NSView? {
         guard rows.indices.contains(row) else { return nil }
+        let item = rows[row]
         let cell = NSTableCellView()
-        let label = NSTextField(labelWithString: rows[row].title)
+
+        let symbolName = item.isDatabase ? "tablecells" : "doc.text"
+        let icon = NSImageView()
+        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+        icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        icon.contentTintColor = DesignTokens.textTertiary
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: item.title)
         label.font = .systemFont(ofSize: 12.5)
         label.textColor = DesignTokens.textPrimary
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
+
+        cell.addSubview(icon)
         cell.addSubview(label)
         cell.textField = label
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+            icon.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+            icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 14),
+            icon.heightAnchor.constraint(equalToConstant: 14),
+            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
             label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
             label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])

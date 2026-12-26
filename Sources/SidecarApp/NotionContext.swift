@@ -124,34 +124,31 @@ final class NotionContext {
     func attachment(pageID: String, maxChars: Int) -> AttachmentDocument? {
         reloadIfNeeded()
         guard let store, let block = store.block(pageID) else { return nil }
+        if block.type == "collection_view_page" {
+            let targetID = block.collectionID ?? pageID
+            guard let dbSnap = store.databaseSnapshot(collectionID: targetID,
+                                                      limit: 40,
+                                                      maxChars: min(maxChars, 16_000)),
+                  !dbSnap.markdown.isEmpty else { return nil }
+            return AttachmentDocument(pageID: pageID,
+                                      title: dbSnap.name,
+                                      markdown: dbSnap.markdown,
+                                      truncated: dbSnap.rows.count < dbSnap.totalRows)
+        }
         let rendered = MarkdownRenderer(store: store, maxChars: maxChars).render(pageID: pageID)
         guard !rendered.markdown.isEmpty else { return nil }
         return AttachmentDocument(pageID: pageID,
-                                  title: store.titleText(of: block),
+                                  title: store.displayTitle(of: block),
                                   markdown: rendered.markdown,
                                   truncated: rendered.truncated)
     }
 
-    /// Page search for @-mentions: title substring, current user's pages only.
-    func searchPages(_ query: String, limit: Int = 20) -> [(id: String, title: String)] {
+    /// Page search for @-mentions: real user pages and full-page databases,
+    /// ranked by match quality and last-edited recency.
+    func searchPages(_ query: String, limit: Int = 20) -> [BlockStore.PageSummary] {
         reloadIfNeeded()
         guard let store else { return [] }
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: [(String, String)] = []
-        for (title, ids) in store.pagesByTitleSnapshot where !title.isEmpty {
-            guard needle.isEmpty || title.lowercased().contains(needle) else { continue }
-            for id in ids.prefix(1) { results.append((id, title)) }
-            if results.count >= limit { break }
-        }
-        if needle.isEmpty {
-            return results.sorted { $0.1.localizedCaseInsensitiveCompare($1.1) == .orderedAscending }
-        }
-        results.sort { lhs, rhs in
-            let l = lhs.1.lowercased().hasPrefix(needle) ? 0 : 1
-            let r = rhs.1.lowercased().hasPrefix(needle) ? 0 : 1
-            return l == r ? lhs.1 < rhs.1 : l < r
-        }
-        return results.map { (id: $0.0, title: $0.1) }
+        return store.searchPages(query: query, limit: limit)
     }
 
     private func prepare() {

@@ -225,9 +225,15 @@ public final class BlockStore {
     /// skipped in favour of AX text.
     public static let supportedSchemaVersion = 134
 
-    private static let blockColumns = "id, type, space_id, meta_user_id, properties, format, content, parent_id, collection_id, last_edited_time"
+    /// Notion stores internal AI chat prompts as orphan `type='page'` rows with
+    /// this null UUID as `parent_id`.
+    public static let nullUUID = "00000000-0000-0000-0000-000000000000"
+    private static let allowedPageParentTables: Set<String> = ["space", "block", "collection", "team"]
+
+    private static let baseBlockColumns = "id, type, space_id, meta_user_id, properties, format, content, parent_id, collection_id, last_edited_time"
 
     private let db: SQLiteConnection
+    private let blockColumns: String
     private var loadedAllBlocks = false
     private var loadedSubtrees = Set<String>()
     private var missingBlockIDs = Set<String>()
@@ -236,10 +242,25 @@ public final class BlockStore {
     private var segmentsCache: [String: [RichText.Segment]] = [:]
     private var pagesByTitle: [String: [String]] = [:]
     private var pagesByNormalizedTitle: [String: [String]] = [:]
+    public private(set) var searchablePages: [PageSummary] = []
     private var collectionsByNormalizedTitle: [String: [String]] = [:]
     private var collectionNameByID: [String: String] = [:]
     private var collectionSchemaByID: [String: String] = [:]
     private var collectionViewPageByCollectionID: [String: String] = [:]
+
+    public struct PageSummary: Codable, Sendable, Equatable {
+        public let id: String
+        public let title: String
+        public let isDatabase: Bool
+        public let lastEdited: Double
+
+        public init(id: String, title: String, isDatabase: Bool = false, lastEdited: Double = 0) {
+            self.id = id
+            self.title = title
+            self.isDatabase = isDatabase
+            self.lastEdited = lastEdited
+        }
+    }
 
     /// Fast on-disk change token (`mtime:size` of `notion.db` and its WAL) so
     /// long-running callers know when to reload the index.
@@ -269,6 +290,16 @@ public final class BlockStore {
         let schemaVersion = (try? db.query("pragma user_version", []) {
             $0.int("user_version") ?? 0
         }.first) ?? 0
+        let existingCols = Set((try? db.query("pragma table_info(block)", []) {
+            $0.string("name") ?? ""
+        }) ?? [])
+        let extraCols = [
+            existingCols.contains("parent_table") ? "parent_table" : "NULL as parent_table",
+            existingCols.contains("is_template") ? "is_template" : "0 as is_template",
+            existingCols.contains("archived_time") ? "archived_time" : "NULL as archived_time",
+            existingCols.contains("moved_to_trash_time") ? "moved_to_trash_time" : "NULL as moved_to_trash_time",
+        ]
+        let blockColumns = Self.baseBlockColumns + ", " + extraCols.joined(separator: ", ")
 
         var byID: [String: Block] = [:]
         var childMap: [String: [String]] = [:]
@@ -278,10 +309,10 @@ public final class BlockStore {
             let sql: String
             let binds: [String?]
             if let userID {
-                sql = "select \(Self.blockColumns) from block where alive=1 and meta_user_id=? and type in ('page','collection_view_page') order by rowid"
+                sql = "select \(blockColumns) from block where alive=1 and meta_user_id=? and type in ('page','collection_view_page') order by rowid"
                 binds = [userID]
             } else {
-                sql = "select \(Self.blockColumns) from block where alive=1 and type in ('page','collection_view_page') order by rowid"
+                sql = "select \(blockColumns) from block where alive=1 and type in ('page','collection_view_page') order by rowid"
                 binds = []
             }
 
@@ -303,6 +334,7 @@ public final class BlockStore {
         self.childrenByParent = childMap
         self.collectionViewPageByCollectionID = cvpByCollection
         self.db = db
+        self.blockColumns = blockColumns
         self.userID = userID
         self.schemaVersion = schemaVersion
 
@@ -334,21 +366,39 @@ public final class BlockStore {
             }
         }
 
-        // Index preloaded pages by title.
+        // Index preloaded real user pages (and full-page databases) by title.
         if preloadIndex {
-            for b in byID.values where b.type == "page" {
-                let title = titleText(of: b)
+            var summaries: [PageSummary] = []
+            summaries.reserveCapacity(byID.count)
+            for b in byID.values where isSearchablePage(b) {
+                let isDatabase = b.type == "collection_view_page"
+                let title = displayTitle(of: b)
                 guard !title.isEmpty else { continue }
-                pagesByTitle[title, default: []].append(b.id)
-                pagesByNormalizedTitle[Self.normalizeTitle(title), default: []].append(b.id)
+                if !isDatabase {
+                    let rawTitle = titleText(of: b)
+                    if !rawTitle.isEmpty {
+                        pagesByTitle[rawTitle, default: []].append(b.id)
+                        pagesByNormalizedTitle[Self.normalizeTitle(rawTitle), default: []].append(b.id)
+                    }
+                }
+                summaries.append(PageSummary(id: b.id, title: title,
+                                             isDatabase: isDatabase,
+                                             lastEdited: b.lastEdited))
             }
+            summaries.sort { lhs, rhs in
+                if lhs.lastEdited != rhs.lastEdited { return lhs.lastEdited > rhs.lastEdited }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
+            searchablePages = summaries
         }
 
         self.loadMS = Date().timeIntervalSince(started) * 1000
     }
 
     private static func decodeBlock(_ row: Row) -> Block {
-        Block(
+        let archived = row.double("archived_time") != nil
+        let trashed = row.double("moved_to_trash_time") != nil
+        return Block(
             id: row.string("id") ?? "",
             type: row.string("type") ?? "",
             spaceID: row.string("space_id") ?? "",
@@ -357,9 +407,108 @@ public final class BlockStore {
             format: row.string("format"),
             content: row.string("content"),
             parentID: row.string("parent_id"),
+            parentTable: row.string("parent_table"),
             collectionID: row.string("collection_id"),
-            lastEdited: row.double("last_edited_time") ?? 0
+            lastEdited: row.double("last_edited_time") ?? 0,
+            isTemplate: (row.int("is_template") ?? 0) != 0,
+            isArchivedOrTrashed: archived || trashed
         )
+    }
+
+    /// True for real user pages and attachable full-page databases. Excludes
+    /// Notion AI chat prompt pseudo-pages (`parent_id == 00000000-...`),
+    /// workflow/automation/comment internals, database templates, and
+    /// archived/trashed blocks.
+    public func isSearchablePage(_ block: Block) -> Bool {
+        let isRealPage = block.type == "page"
+        let isFullPageDatabase = block.type == "collection_view_page"
+            && !(block.collectionID?.isEmpty ?? true)
+        guard isRealPage || isFullPageDatabase else { return false }
+        guard !block.isTemplate, !block.isArchivedOrTrashed else { return false }
+        guard let parentID = block.parentID, !parentID.isEmpty, parentID != Self.nullUUID else {
+            return false
+        }
+        if let parentTable = block.parentTable, !parentTable.isEmpty,
+           !Self.allowedPageParentTables.contains(parentTable) {
+            return false
+        }
+        return true
+    }
+
+    /// Clean single-line title for display and search. For `collection_view_page`
+    /// blocks, prefers the live `collection.name` over stale `block.properties.title`.
+    public func displayTitle(of block: Block) -> String {
+        let raw: String
+        if block.type == "collection_view_page",
+           let collID = block.collectionID,
+           let name = collectionNameByID[collID], !name.isEmpty {
+            raw = name
+        } else {
+            raw = titleText(of: block)
+        }
+        return raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Ranked page-title search for `@` mentions. Evaluates all searchable pages
+    /// before slicing to `limit`: exact → prefix → substring → multi-token,
+    /// tie-broken by `lastEdited` descending. Empty queries return the most
+    /// recently edited pages first.
+    public func searchPages(query: String, limit: Int = 20) -> [PageSummary] {
+        let cap = max(1, limit)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if needle.isEmpty {
+            var out: [PageSummary] = []
+            out.reserveCapacity(min(cap, searchablePages.count))
+            var seenKeys = Set<String>()
+            for page in searchablePages {
+                let key = "\(page.isDatabase ? "d" : "p")|\(page.title.lowercased())"
+                guard seenKeys.insert(key).inserted else { continue }
+                out.append(page)
+                if out.count >= cap { break }
+            }
+            return out
+        }
+
+        let tokens = needle.split(whereSeparator: \.isWhitespace).map(String.init)
+        var scored: [(tier: Int, page: PageSummary)] = []
+        for page in searchablePages {
+            let lowered = page.title.lowercased()
+            let tier: Int
+            if lowered == needle {
+                tier = 0
+            } else if lowered.hasPrefix(needle) {
+                tier = 1
+            } else if lowered.contains(needle) {
+                tier = 2
+            } else if tokens.count > 1 && tokens.allSatisfy({ lowered.contains($0) }) {
+                tier = 3
+            } else {
+                continue
+            }
+            scored.append((tier, page))
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+            if lhs.page.lastEdited != rhs.page.lastEdited {
+                return lhs.page.lastEdited > rhs.page.lastEdited
+            }
+            return lhs.page.title.localizedCaseInsensitiveCompare(rhs.page.title) == .orderedAscending
+        }
+
+        var out: [PageSummary] = []
+        out.reserveCapacity(min(cap, scored.count))
+        var seenKeys = Set<String>()
+        for entry in scored {
+            let key = "\(entry.page.isDatabase ? "d" : "p")|\(entry.page.title.lowercased())"
+            guard seenKeys.insert(key).inserted else { continue }
+            out.append(entry.page)
+            if out.count >= cap { break }
+        }
+        return out
     }
 
     private func cacheBlock(_ b: Block) {
@@ -437,10 +586,10 @@ public final class BlockStore {
         let sql: String
         let binds: [String?]
         if let userID {
-            sql = "select \(Self.blockColumns) from block where alive=1 and meta_user_id=? order by rowid"
+            sql = "select \(blockColumns) from block where alive=1 and meta_user_id=? order by rowid"
             binds = [userID]
         } else {
-            sql = "select \(Self.blockColumns) from block where alive=1 order by rowid"
+            sql = "select \(blockColumns) from block where alive=1 order by rowid"
             binds = []
         }
         if let rows = try? db.query(sql, binds, Self.decodeBlock) {
@@ -460,10 +609,10 @@ public final class BlockStore {
             let sql: String
             var binds: [String?] = chunk.map { Optional($0) }
             if let userID {
-                sql = "select \(Self.blockColumns) from block where alive=1 and id in (\(placeholders)) and meta_user_id=?"
+                sql = "select \(blockColumns) from block where alive=1 and id in (\(placeholders)) and meta_user_id=?"
                 binds.append(userID)
             } else {
-                sql = "select \(Self.blockColumns) from block where alive=1 and id in (\(placeholders))"
+                sql = "select \(blockColumns) from block where alive=1 and id in (\(placeholders))"
             }
             if let rows = try? db.query(sql, binds, Self.decodeBlock) {
                 let found = Set(rows.map(\.id))
@@ -486,10 +635,10 @@ public final class BlockStore {
             let sql: String
             var binds: [String?] = chunk.map { Optional($0) }
             if let userID {
-                sql = "select \(Self.blockColumns) from block where alive=1 and parent_id in (\(placeholders)) and meta_user_id=? order by rowid"
+                sql = "select \(blockColumns) from block where alive=1 and parent_id in (\(placeholders)) and meta_user_id=? order by rowid"
                 binds.append(userID)
             } else {
-                sql = "select \(Self.blockColumns) from block where alive=1 and parent_id in (\(placeholders)) order by rowid"
+                sql = "select \(blockColumns) from block where alive=1 and parent_id in (\(placeholders)) order by rowid"
             }
             if let rows = try? db.query(sql, binds, Self.decodeBlock) {
                 out.append(contentsOf: rows)
@@ -563,10 +712,10 @@ public final class BlockStore {
         let sql: String
         let binds: [String?]
         if let userID {
-            sql = "select \(Self.blockColumns) from block where id=? and alive=1 and meta_user_id=? limit 1"
+            sql = "select \(blockColumns) from block where id=? and alive=1 and meta_user_id=? limit 1"
             binds = [id, userID]
         } else {
-            sql = "select \(Self.blockColumns) from block where id=? and alive=1 limit 1"
+            sql = "select \(blockColumns) from block where id=? and alive=1 limit 1"
             binds = [id]
         }
         if let fetched = (try? db.query(sql, binds, Self.decodeBlock))?.first {
@@ -693,12 +842,12 @@ public final class BlockStore {
         let rowBinds: [String?]
         if let userID {
             countSQL = "select count(*) as c from block where alive=1 and parent_id=? and meta_user_id=? and type='page'"
-            rowSQL = "select \(Self.blockColumns) from block where alive=1 and parent_id=? and meta_user_id=? and type='page' order by last_edited_time desc limit \(max(1, min(limit, 200)))"
+            rowSQL = "select \(blockColumns) from block where alive=1 and parent_id=? and meta_user_id=? and type='page' order by last_edited_time desc limit \(max(1, min(limit, 200)))"
             countBinds = [collID, userID]
             rowBinds = [collID, userID]
         } else {
             countSQL = "select count(*) as c from block where alive=1 and parent_id=? and type='page'"
-            rowSQL = "select \(Self.blockColumns) from block where alive=1 and parent_id=? and type='page' order by last_edited_time desc limit \(max(1, min(limit, 200)))"
+            rowSQL = "select \(blockColumns) from block where alive=1 and parent_id=? and type='page' order by last_edited_time desc limit \(max(1, min(limit, 200)))"
             countBinds = [collID]
             rowBinds = [collID]
         }
@@ -816,19 +965,20 @@ public final class BlockStore {
             if hits.count >= cap { return hits }
         }
 
-        // 2. Matching page titles via SQLite.
+        // 2. Matching page titles via SQLite (excluding orphan AI prompts, workflows, templates).
         let pageSQL: String
         let pageBinds: [String?]
         if let userID {
-            pageSQL = "select \(Self.blockColumns) from block where alive=1 and meta_user_id=? and type='page' and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(cap)"
+            pageSQL = "select \(blockColumns) from block where alive=1 and meta_user_id=? and type='page' and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(cap * 4)"
             pageBinds = [userID, lowered]
         } else {
-            pageSQL = "select \(Self.blockColumns) from block where alive=1 and type='page' and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(cap)"
+            pageSQL = "select \(blockColumns) from block where alive=1 and type='page' and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(cap * 4)"
             pageBinds = [lowered]
         }
         for b in (try? db.query(pageSQL, pageBinds, Self.decodeBlock)) ?? [] {
             cacheBlock(b)
-            let title = titleText(of: b).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSearchablePage(b) else { continue }
+            let title = displayTitle(of: b)
             guard !title.isEmpty, title.lowercased().contains(lowered) else { continue }
             if seenPages.insert(b.id).inserted {
                 hits.append(LocalSearchHit(pageID: b.id, blockID: nil, pageTitle: title,
@@ -843,10 +993,10 @@ public final class BlockStore {
         let blockSQL: String
         let blockBinds: [String?]
         if let userID {
-            blockSQL = "select \(Self.blockColumns) from block where alive=1 and meta_user_id=? and type not in ('page','collection_view_page') and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(remaining * 3)"
+            blockSQL = "select \(blockColumns) from block where alive=1 and meta_user_id=? and type not in ('page','collection_view_page') and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(remaining * 4)"
             blockBinds = [userID, lowered]
         } else {
-            blockSQL = "select \(Self.blockColumns) from block where alive=1 and type not in ('page','collection_view_page') and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(remaining * 3)"
+            blockSQL = "select \(blockColumns) from block where alive=1 and type not in ('page','collection_view_page') and instr(lower(properties), ?)>0 order by last_edited_time desc limit \(remaining * 4)"
             blockBinds = [lowered]
         }
         var seenBlocks = Set<String>()
@@ -856,9 +1006,10 @@ public final class BlockStore {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, text.lowercased().contains(lowered), seenBlocks.insert(b.id).inserted else { continue }
             let owner = owningPage(of: b)
+            if let owner, !isSearchablePage(owner) { continue }
             hits.append(LocalSearchHit(pageID: owner?.id ?? b.parentID ?? b.id,
                                        blockID: b.id,
-                                       pageTitle: owner.map { titleText(of: $0) } ?? "Untitled",
+                                       pageTitle: owner.map { displayTitle(of: $0) } ?? "Untitled",
                                        snippet: String(text.prefix(160)),
                                        kind: "block"))
             if hits.count >= cap { break }
