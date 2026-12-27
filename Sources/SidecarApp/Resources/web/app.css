@@ -75,6 +75,23 @@ html, body {
   overscroll-behavior: contain;
 }
 
+/* Centered reading column when expanded into full-content Canvas mode. */
+@media (min-width: 760px) {
+  #transcript {
+    padding: 22px 32px 14px;
+  }
+  #transcript > .msg,
+  #transcript > .notice,
+  #transcript > .tool-card,
+  #transcript > .reasoning,
+  #transcript > .empty {
+    max-width: 780px;
+    margin-left: auto;
+    margin-right: auto;
+    width: 100%;
+  }
+}
+
 #transcript::-webkit-scrollbar { width: 10px; }
 #transcript::-webkit-scrollbar-thumb {
   background: transparent;

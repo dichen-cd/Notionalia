@@ -97,6 +97,35 @@ public enum PanelPlacement {
                   offset: offset, collapsed: collapsed).frame
     }
 
+    /// Frame for full-content Canvas mode, anchored precisely to Notion's main
+    /// content pane (`contentCanvas`, already in AppKit coords). Falls back to
+    /// `notionWindow` inset from the top by `tabBarInset` so Notion's top tab
+    /// bar always stays exposed and clickable.
+    public static func canvasPlacement(notionWindow: CGRect,
+                                       contentCanvas: CGRect?,
+                                       screen: CGRect,
+                                       tabBarInset: CGFloat = 40) -> PanelPlacementResult {
+        guard notionWindow.width > 0, notionWindow.height > 0,
+              screen.width > 0, screen.height > 0 else {
+            return PanelPlacementResult(frame: .zero, overlays: true, collapsed: false)
+        }
+
+        let raw: CGRect
+        if let contentCanvas, contentCanvas.width >= 320, contentCanvas.height >= 240 {
+            raw = contentCanvas
+        } else {
+            let h = max(240, notionWindow.height - tabBarInset)
+            raw = CGRect(x: notionWindow.minX, y: notionWindow.minY,
+                         width: notionWindow.width, height: h)
+        }
+
+        let clipped = raw.intersection(screen)
+        let target = (!clipped.isNull && clipped.width >= 320 && clipped.height >= 240)
+            ? clipped
+            : clamped(raw, to: screen)
+        return PanelPlacementResult(frame: target, overlays: true, collapsed: false)
+    }
+
     /// Converts an Accessibility (top-left origin, y down) rectangle into
     /// AppKit screen coordinates. The primary display defines the origin.
     public static func appKitFrame(fromAX rect: CGRect, primaryHeight: CGFloat) -> CGRect {

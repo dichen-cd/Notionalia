@@ -99,6 +99,7 @@ public struct SidecarConfig: Codable {
         public var gap: Double = 12
         public var side = "right"
         public var pinned = false
+        public var takeoverAIChat = true
         public init() {}
         public init(from decoder: Decoder) throws {
             self.init()
@@ -111,6 +112,7 @@ public struct SidecarConfig: Codable {
             gap = c.value(.gap, gap)
             side = c.value(.side, side)
             pinned = c.value(.pinned, pinned)
+            takeoverAIChat = c.value(.takeoverAIChat, takeoverAIChat)
         }
 
         public var geometry: PanelGeometry {

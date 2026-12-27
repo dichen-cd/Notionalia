@@ -56,4 +56,38 @@ final class NotionTracker {
         ensureAccessibilityEnabled()
         return AX.focusedBlockInfo(pid: pid)
     }
+
+    /// Notion's main content pane in AX coordinates (excluding the top tab bar
+    /// and any docked left navigation sidebar).
+    func contentCanvasFrame() -> CGRect? {
+        guard AX.isTrusted, let pid else { return nil }
+        ensureAccessibilityEnabled()
+        return AX.contentCanvasFrame(pid: pid)
+    }
+
+    /// True when Notion is showing a modal/hover overlay (Quick Find `⌘K`/`⌘P`,
+    /// Settings, Trash, etc.) over `canvasFrame` (in AX coordinates).
+    func hasContentOverlay(canvasFrame: CGRect) -> Bool {
+        guard AX.isTrusted, let pid else { return false }
+        return AX.hasContentOverlay(pid: pid, canvasFrame: canvasFrame)
+    }
+
+    /// Activates Notion and forwards a Command-modified keystroke (e.g. ⌘K or ⌘P)
+    /// so shortcuts pressed while Canvas holds focus still trigger Notion Search.
+    func activateAndSendCommandKey(keyCode: CGKeyCode) {
+        guard let app = NSWorkspace.shared.runningApplications
+            .first(where: { $0.bundleIdentifier == Self.bundleID }) else { return }
+        app.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard let source = CGEventSource(stateID: .hidSystemState),
+                  let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+                return
+            }
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
 }

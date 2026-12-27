@@ -157,5 +157,14 @@
   "status.diagnostics": "Diagnostics…",
   "diagnostics.copy": "Copy",
   "diagnostics.close": "Close",
-  "quick.search_placeholder": "Search quick actions (/)"
+  "quick.search_placeholder": "Search quick actions (/)",
+  "header.canvas.enter": "Expand to Notion content area (⌘⇧F)",
+  "header.canvas.exit": "Return to sidebar (⌘⇧F)",
+  "settings.takeover_ai_chat": "Take over Notion AI tab (/chat)",
+  "context.workspace": "Workspace",
+  "context.workspace_ondemand": "on-demand",
+  "context.tip.workspace": "Full-page workspace mode. Use @ to attach pages or ask across your workspace.",
+  "context.attach_recent": "+ %@",
+  "context.attach_recent.tooltip": "Attach recently viewed page: %@",
+  "input.workspace.placeholder": "Ask across your Notion workspace, or type @ to attach pages…"
 }

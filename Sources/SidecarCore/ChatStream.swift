@@ -94,6 +94,9 @@ public struct PromptContext: Sendable {
     /// Set when a long page (> inlineDocChars) omits `[document]` on turn 1 so
     /// the agent knows the page size and to fetch on demand via `notionalia_read_page`.
     public var omittedLongDocumentChars: Int?
+    /// True when chatting in full-page Workspace Canvas mode without a bound page
+    /// (e.g. Notion `/chat` tab takeover).
+    public var workspaceMode: Bool
 
     public init(pageTitle: String? = nil, pageID: String? = nil,
                 collectionID: String? = nil, blockID: String? = nil,
@@ -103,7 +106,8 @@ public struct PromptContext: Sendable {
                 selection: SelectionContext? = nil,
                 attachments: [AttachmentContext] = [],
                 documentIsPartial: Bool = false,
-                omittedLongDocumentChars: Int? = nil) {
+                omittedLongDocumentChars: Int? = nil,
+                workspaceMode: Bool = false) {
         self.pageTitle = pageTitle
         self.pageID = pageID
         self.collectionID = collectionID
@@ -117,6 +121,7 @@ public struct PromptContext: Sendable {
         self.attachments = attachments
         self.documentIsPartial = documentIsPartial
         self.omittedLongDocumentChars = omittedLongDocumentChars
+        self.workspaceMode = workspaceMode
     }
 }
 
@@ -156,7 +161,15 @@ public enum PromptBuilder {
         } else if let id = context.pageID, !id.isEmpty, context.document == nil {
             page.append("note: use notionalia_read_page or notion-fetch with pageID instead of notion-search if you need the page content")
         }
-        if !page.isEmpty { sections.append("[page]\n" + page.joined(separator: "\n")) }
+        if !page.isEmpty {
+            sections.append("[page]\n" + page.joined(separator: "\n"))
+        } else if context.workspaceMode {
+            sections.append("""
+            [workspace]
+            mode: full-page workspace chat (no single page bound)
+            note: use notionalia_search_local, notionalia_read_page, notionalia_query_database, or Notion MCP tools on demand to read or edit workspace content
+            """)
+        }
 
         if let outline = context.outline, !outline.isEmpty {
             sections.append("[outline]\n" + outline)

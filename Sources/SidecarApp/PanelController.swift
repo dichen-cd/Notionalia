@@ -26,6 +26,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var lastTitleTime: TimeInterval = 0
 
     private var collapsed = false
+    private var canvasMode = false
+    private var canvasTriggeredByAIChat = false
+    private var canvasEntryURL: String?
+    private var canvasEntryTitle: String?
+    private var canvasDismissedForAIChat = false
+    private var isOnAIChatRoute = false
+    private var lastCanvasAXRect: CGRect = .zero
+    private var lastOverlayCheckTime: TimeInterval = 0
     private var pinned: Bool
     private var readOnly: Bool { root.selectedAgent == "plan" }
     private var userHidden = false
@@ -88,6 +96,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var resolvedModel: ModelRef?
     private var activePageID: String?
     private var pageSessionIDs: [String: String] = [:]
+    private var workspaceSessionID: String?
+    private var lastVisitedPage: (id: String, title: String)?
     private var pageSwitchTask: Task<Void, Never>?
     private let trace = ProcessInfo.processInfo.environment["NOTIONALIA_TRACE"] == "1"
 
@@ -98,6 +108,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         for record in registry.sorted {
             if let page = record.pageID, pageSessionIDs[page] == nil {
                 pageSessionIDs[page] = record.id
+            } else if record.pageID == nil, workspaceSessionID == nil {
+                workspaceSessionID = record.id
             }
         }
         memory = PanelMemoryStore(directory: store.directory)
@@ -172,6 +184,11 @@ final class PanelController: NSObject, NSWindowDelegate {
             self?.applyAgentMode(agent)
         }
         root.onTogglePin = { [weak self] in self?.togglePin() }
+        root.onToggleCanvas = { [weak self] in self?.toggleCanvas() }
+        root.onAttachRecentPage = { [weak self] in
+            guard let self, let recent = self.lastVisitedPage else { return }
+            self.addAttachment(PagePickerViewController.Page(id: recent.id, title: recent.title))
+        }
         root.onNewChat = { [weak self] in
             self?.startNewChat()
         }
@@ -180,6 +197,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.onExpand = { [weak self] in self?.expand() }
         root.onHistory = { [weak self] in
             guard let self else { return }
+            if self.canvasMode && self.root.canShowHistorySidebar {
+                self.root.toggleHistorySidebar()
+                self.refreshHistorySidebar()
+                return
+            }
             let records = self.registry.sorted
             Log.write("history: \(records.count) record(s), active page \(self.activePageID ?? "nil")")
             self.root.showHistory(records, currentID: self.chat.sessionID)
@@ -190,14 +212,22 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.onHistoryRemove = { [weak self] id in
             guard let self else { return }
             self.registry.remove(id: id)
+            if self.workspaceSessionID == id {
+                self.workspaceSessionID = self.registry.sorted.first(where: { $0.pageID == nil })?.id
+            }
             if self.chat.sessionID == id {
                 // The session itself stays on the server; just stop pointing at it.
                 self.chat.reset()
                 self.activePageID = nil
                 self.root.clearTranscript()
-                self.root.setContextState(self.lastPageTitle == nil ? .notInContext : .willInject)
+                if self.isOnAIChatRoute {
+                    self.root.setWorkspaceMode(true, recentPageTitle: self.lastVisitedPage?.title)
+                } else {
+                    self.root.setContextState(self.lastPageTitle == nil ? .notInContext : .willInject)
+                }
             }
             self.pageSessionIDs = self.pageSessionIDs.filter { $0.value != id }
+            self.refreshHistorySidebar()
             Log.write("history: removed \(id) from the panel list")
         }
         root.onClearSelection = { [weak self] in
@@ -277,7 +307,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         attachments.removeAll()
         root.clearAttachments()
         lastUserText = nil
-        if let active = activePageID { pageSessionIDs[active] = nil }
+        if isOnAIChatRoute {
+            workspaceSessionID = nil
+        } else if let active = activePageID {
+            pageSessionIDs[active] = nil
+        }
         activePageID = nil
         mcpWarningShown = false
         lastMCPCheck = .distantPast
@@ -297,23 +331,53 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.closeContextPopover()
         root.clearTranscript()
         root.setSelection(nil)
-        root.setFooter(pageID: lastPageID ?? lastCollectionID, blockID: activeBlockID)
-        root.setContextState((lastPageTitle == nil || lastIsCollection) ? .notInContext : .willInject)
+        if isOnAIChatRoute {
+            root.setFooter(pageID: nil, blockID: nil)
+            root.setWorkspaceMode(true, recentPageTitle: lastVisitedPage?.title)
+        } else {
+            root.setFooter(pageID: lastPageID ?? lastCollectionID, blockID: activeBlockID)
+            root.setContextState((lastPageTitle == nil || lastIsCollection) ? .notInContext : .willInject)
+        }
+        refreshHistorySidebar()
         Log.write("panel: new chat")
+    }
+
+    private func refreshHistorySidebar() {
+        guard canvasMode else { return }
+        root.updateHistorySidebar(registry.sorted, currentID: chat.sessionID)
     }
 
     private func installKeyMonitor() {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, window.isKeyWindow else { return event }
-            if event.keyCode == 53, !collapsed {
-                if root.hasMarkedText {
-                    // Let the input method cancel its candidate window first.
-                    return event
-                }
-                collapse()
+            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            // ⌘⇧F toggles full-content Canvas mode.
+            if mods == [.command, .shift], event.keyCode == 3 {
+                toggleCanvas()
                 return nil
             }
-            if event.modifierFlags.contains(.command), event.keyCode == 45 {
+            // In Canvas mode, forward Notion's Search / Quick Find shortcuts
+            // (⌘K = 40, ⌘P = 35) by exiting Canvas back to sidebar first.
+            if canvasMode, mods == [.command], (event.keyCode == 40 || event.keyCode == 35) {
+                exitCanvas(userDismissed: true)
+                tracker.activateAndSendCommandKey(keyCode: CGKeyCode(event.keyCode))
+                return nil
+            }
+            if event.keyCode == 53 {
+                if root.hasMarkedText || root.hasOpenPopover {
+                    // Let the input method or popover cancel first.
+                    return event
+                }
+                if canvasMode {
+                    exitCanvas(userDismissed: true)
+                    return nil
+                }
+                if !collapsed {
+                    collapse()
+                    return nil
+                }
+            }
+            if mods == [.command], event.keyCode == 45 {
                 startNewChat()
                 root.focusInput()
                 return nil
@@ -456,13 +520,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func otherAppActivated(bundleID: String?) {
-        Log.write("activate: \(bundleID ?? "nil") visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
+        Log.write("activate: \(bundleID ?? "nil") visible=\(window.isVisible) pinned=\(pinned) canvas=\(canvasMode) input=\(root.isInputFocused) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
         guard bundleID != Bundle.main.bundleIdentifier else { return }
         let decision = VisibilityPolicy.onOtherAppActivated(
             pinned: pinned,
             visible: window.isVisible,
             isKeyWindow: window.isKeyWindow,
-            inputFocused: root.isInputFocused)
+            inputFocused: root.isInputFocused,
+            isCanvas: canvasMode)
         switch decision {
         case .stayHidden, .stayPinned:
             return
@@ -642,6 +707,20 @@ final class PanelController: NSObject, NSWindowDelegate {
         print("panel self-check: long content fits \(longContentOK ? "ok" : "unexpected")")
         if !longContentOK { exit(18) }
 
+        // Exercise full-content Canvas mode at wide desktop dimensions to ensure
+        // the history sidebar and centered composer stay unambiguous.
+        root.setCanvasMode(true)
+        root.setWorkspaceMode(true, recentPageTitle: "Conspiracy of Sisyphus")
+        window.setFrame(NSRect(x: 100, y: 100, width: 1120, height: 800), display: false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        let canvasReport = root.layoutReport()
+        let canvasFits = abs(root.frame.width - window.frame.width) < 0.5 && canvasReport.ambiguous.isEmpty
+        print("panel self-check: canvas layout subviews=\(canvasReport.subviews) ambiguous=\(canvasReport.ambiguous.count) root=\(Int(root.frame.width)) win=\(Int(window.frame.width)) \(canvasFits ? "ok" : "unexpected")")
+        root.setWorkspaceMode(false)
+        root.setCanvasMode(false)
+        if !canvasFits { exit(19) }
+
         if !report.ambiguous.isEmpty {
             exit(2)
         }
@@ -668,9 +747,75 @@ final class PanelController: NSObject, NSWindowDelegate {
         Log.write("panel: pinned = \(pinned)")
     }
 
-    // MARK: - Collapse
+    // MARK: - Collapse & Canvas
+
+    func toggleCanvas() {
+        if canvasMode {
+            exitCanvas(userDismissed: true)
+        } else {
+            canvasDismissedForAIChat = false
+            enterCanvas(triggeredByAIChat: isOnAIChatRoute)
+        }
+    }
+
+    func enterCanvas(triggeredByAIChat: Bool) {
+        guard !canvasMode else { return }
+        Log.write("panel: enter canvas (aiChat=\(triggeredByAIChat))")
+        if collapsed {
+            collapsed = false
+            root.setCollapsed(false)
+        }
+        canvasMode = true
+        canvasTriggeredByAIChat = triggeredByAIChat
+        canvasEntryURL = lastWindowURL
+        canvasEntryTitle = lastPageTitle
+        root.closeContextPopover()
+        root.closeHistory()
+        window.hasShadow = false
+        window.alphaValue = 1
+        root.setCanvasMode(true)
+        if triggeredByAIChat {
+            switchToWorkspaceSession()
+            root.setWorkspaceMode(true, recentPageTitle: lastVisitedPage?.title)
+            root.setFooter(pageID: nil, blockID: nil)
+        }
+        refreshHistorySidebar()
+        applyPlacement(force: true)
+        if !window.isVisible {
+            userHidden = false
+            window.orderFrontRegardless()
+            startFollowTimer()
+        }
+        if !triggeredByAIChat {
+            window.makeKey()
+            root.focusInput()
+        }
+    }
+
+    func exitCanvas(userDismissed: Bool) {
+        guard canvasMode else { return }
+        Log.write("panel: exit canvas (userDismissed=\(userDismissed) aiChat=\(isOnAIChatRoute))")
+        canvasMode = false
+        if userDismissed && isOnAIChatRoute {
+            canvasDismissedForAIChat = true
+        }
+        canvasTriggeredByAIChat = false
+        canvasEntryURL = nil
+        canvasEntryTitle = nil
+        lastCanvasAXRect = .zero
+        window.hasShadow = true
+        root.setCanvasMode(false)
+        if !isOnAIChatRoute {
+            root.setWorkspaceMode(false)
+        }
+        applyPlacement(force: true)
+        window.alphaValue = overlay ? 0.97 : 1
+    }
 
     func collapse() {
+        if canvasMode {
+            exitCanvas(userDismissed: true)
+        }
         guard !collapsed else { return }
         Log.write("panel: collapse")
         collapsed = true
@@ -736,8 +881,23 @@ final class PanelController: NSObject, NSWindowDelegate {
         if observer == nil { attachObserver() }
         applyPlacement(force: false)
         updateTitleIfNeeded()
+        checkNotionOverlayIfNeeded()
         updateTrustBanner()
         enforceVisibility()
+    }
+
+    /// Exits full-content Canvas back to sidebar immediately whenever Notion
+    /// opens a modal/hover overlay (Quick Find `⌘K`/`⌘P`, Settings, Trash, etc.)
+    /// over our covered content region.
+    private func checkNotionOverlayIfNeeded() {
+        guard canvasMode, window.isVisible, !lastCanvasAXRect.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastOverlayCheckTime >= 0.12 else { return }
+        lastOverlayCheckTime = now
+        if tracker.hasContentOverlay(canvasFrame: lastCanvasAXRect) {
+            Log.write("canvas: Notion overlay detected over content area; returning to sidebar")
+            exitCanvas(userDismissed: true)
+        }
     }
 
     /// Belt and braces for the fade-out. App-activation notifications are the
@@ -748,7 +908,10 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// requiring that the panel is not key, so a hotkey-opened panel over
     /// Chrome is not dismissed) makes the fade unconditional.
     private func enforceVisibility() {
-        guard window.isVisible, !pinned, !userHidden, !window.isKeyWindow else { return }
+        guard window.isVisible, !userHidden else { return }
+        if !canvasMode {
+            guard !pinned, !window.isKeyWindow else { return }
+        }
         // A popover (history, context, model picker) takes key from the panel
         // while it is open. Do not treat that as "the user left".
         guard !NSApp.windows.contains(where: { $0 !== window && $0.isVisible }) else { return }
@@ -771,8 +934,51 @@ final class PanelController: NSObject, NSWindowDelegate {
         lastTitleTime = now
         let windowTitle = tracker.focusedWindowTitle()
         let windowURL = tracker.focusedWindowURL()
+        let isAIChat = windowURL.map(VirtualState.isAIChatURL) ?? false
+
+        if isAIChat {
+            let enteredNow = !isOnAIChatRoute
+            isOnAIChatRoute = true
+            lastWindowURL = windowURL
+            lastPageTitle = L10n.t("context.workspace")
+            lastPageID = nil
+            lastCollectionID = nil
+            lastIsCollection = false
+            activeBlockID = nil
+            root.setWorkspaceMode(true, recentPageTitle: lastVisitedPage?.title)
+            root.setFooter(pageID: nil, blockID: nil)
+            if store.config.panel.takeoverAIChat,
+               !canvasMode,
+               !canvasDismissedForAIChat,
+               !userHidden {
+                enterCanvas(triggeredByAIChat: true)
+            } else if enteredNow, !canvasMode {
+                switchToWorkspaceSession()
+            }
+            return
+        }
+
+        if isOnAIChatRoute {
+            isOnAIChatRoute = false
+            canvasDismissedForAIChat = false
+            root.setWorkspaceMode(false)
+            if canvasMode {
+                exitCanvas(userDismissed: false)
+            }
+        }
+
         let title = IdentityResolver.pageTitle(fromWindowTitle: windowTitle)
         if title != lastPageTitle || windowURL != lastWindowURL {
+            // If the user clicked another tab or sidebar page while manually
+            // in Canvas mode, they want to read that page — return to sidebar.
+            if canvasMode {
+                let urlChanged = windowURL != nil && canvasEntryURL != nil && windowURL != canvasEntryURL
+                let titleChangedWithoutURL = windowURL == nil && title != canvasEntryTitle
+                if urlChanged || titleChangedWithoutURL {
+                    Log.write("canvas: navigated to another page; returning to sidebar")
+                    exitCanvas(userDismissed: false)
+                }
+            }
             let titleChanged = title != lastPageTitle
             lastPageTitle = title
             lastWindowURL = windowURL
@@ -783,6 +989,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             lastFocusedBlockText = nil
             lastFocusedBlockPageID = nil
             lastPassiveBlockText = nil
+            root.setWorkspaceMode(false)
             root.setPageTitle(title)
             // A new window title or URL means a different page view until
             // identity says otherwise; never leave the old page's context state behind.
@@ -864,6 +1071,10 @@ final class PanelController: NSObject, NSWindowDelegate {
         lastPageID = summary.pageID
         lastCollectionID = summary.collectionID
         lastIsCollection = summary.isCollection
+        if let pid = summary.pageID {
+            let label = summary.title ?? lastPageTitle ?? ""
+            if !label.isEmpty { lastVisitedPage = (pid, label) }
+        }
         if let resolvedTitle = summary.title, !resolvedTitle.isEmpty,
            resolvedTitle != lastPageTitle {
             root.setPageTitle(resolvedTitle)
@@ -950,6 +1161,36 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         lastNotionRect = notion
 
+        if canvasMode {
+            let canvasAX = tracker.contentCanvasFrame()
+            lastCanvasAXRect = canvasAX ?? CGRect(
+                x: axFrame.minX,
+                y: axFrame.minY + 40,
+                width: axFrame.width,
+                height: max(240, axFrame.height - 40)
+            )
+            let canvasAppKit = canvasAX.map {
+                PanelPlacement.appKitFrame(fromAX: $0, primaryHeight: primaryHeight)
+            }
+            let result = PanelPlacement.canvasPlacement(notionWindow: notion,
+                                                        contentCanvas: canvasAppKit,
+                                                        screen: screenVisibleFrame)
+            let target = result.frame
+            guard target.width > 0, target.height > 0 else { return }
+            let current = window.frame
+            if !force,
+               abs(target.minX - current.minX) < 0.5,
+               abs(target.minY - current.minY) < 0.5,
+               abs(target.width - current.width) < 0.5,
+               abs(target.height - current.height) < 0.5 {
+                return
+            }
+            isProgrammaticFrame = true
+            window.setFrame(target, display: false)
+            isProgrammaticFrame = false
+            return
+        }
+
         let key = PanelMemoryStore.bucketKey(bundleID: NotionTracker.bundleID,
                                              windowSize: notion.size)
         if memoryKey != key {
@@ -1030,7 +1271,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     private func recordFrame() {
-        guard !isProgrammaticFrame, !collapsed else { return }
+        guard !isProgrammaticFrame, !collapsed, !canvasMode else { return }
         // Size intermediates are skipped: one authoritative record happens
         // when the resize strip is released.
         guard !isResizing else { return }
@@ -1089,17 +1330,26 @@ extension PanelController {
             guard let self else { return }
             // `title` is the page-name fallback; OpenCode replaces it with an
             // LLM summary through `session.renamed` after the first prompt.
+            let isWorkspace = self.isOnAIChatRoute
+            let pageID = isWorkspace ? nil : self.lastPageID
+            let pageTitle = isWorkspace ? L10n.t("context.workspace") : (self.lastPageTitle ?? title)
             self.registry.upsert(PanelSessionRecord(
-                id: id, title: title, pageTitle: self.lastPageTitle ?? title,
-                pageID: self.lastPageID, agent: agent,
+                id: id, title: title, pageTitle: pageTitle,
+                pageID: pageID, agent: agent,
                 model: self.root.selectedModel?.display, updated: Date().timeIntervalSince1970,
                 injected: false, compacted: false, preview: nil,
                 modelID: nil, modelProvider: nil))
-            if let page = self.lastPageID { self.pageSessionIDs[page] = id }
+            if let page = pageID {
+                self.pageSessionIDs[page] = id
+            } else {
+                self.workspaceSessionID = id
+            }
+            self.refreshHistorySidebar()
         }
         chat.onSessionRenamed = { [weak self] id, title in
             guard let self else { return }
             self.registry.update(id: id) { $0.title = title }
+            self.refreshHistorySidebar()
             Log.write("history: session \(id) title -> \(title)")
         }
         chat.onAssistantStart = { [weak self] in
@@ -1223,6 +1473,59 @@ extension PanelController {
 
         let windowTitle = tracker.focusedWindowTitle()
         let windowURL = tracker.focusedWindowURL()
+        let inWorkspaceMode = isOnAIChatRoute || (windowURL.map(VirtualState.isAIChatURL) ?? false)
+
+        if inWorkspaceMode {
+            let attachmentContexts = attachments.map {
+                AttachmentContext(title: $0.title, pageID: $0.id,
+                                  markdown: $0.markdown, isPartial: $0.truncated)
+            }
+            let context = PromptContext(attachments: attachmentContexts, workspaceMode: true)
+            let prompt = PromptBuilder.build(context: context, userText: text)
+            let agent = root.selectedAgent
+            let title = L10n.t("context.workspace")
+            let turn = turnCount + 1
+
+            pendingSelection = nil
+            root.setSelection(nil)
+            if !attachments.isEmpty {
+                Log.write("attachments: sending \(attachments.count) page(s) in workspace mode")
+                attachments.removeAll()
+                root.clearAttachments()
+            }
+
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await chat.send(prompt: prompt, agent: agent, model: self.modelOverride, title: title)
+                    self.turnCount = turn
+                    if let id = self.chat.sessionID {
+                        self.workspaceSessionID = id
+                        let existing = self.registry.record(id: id)
+                        self.registry.upsert(PanelSessionRecord(
+                            id: id,
+                            title: existing?.title ?? title,
+                            pageTitle: L10n.t("context.workspace"),
+                            pageID: nil,
+                            agent: agent,
+                            model: self.root.selectedModel?.display,
+                            updated: Date().timeIntervalSince1970,
+                            injected: false,
+                            compacted: false,
+                            preview: text,
+                            modelID: (self.modelOverride ?? self.resolvedModel)?.id,
+                            modelProvider: (self.modelOverride ?? self.resolvedModel)?.providerID))
+                        self.refreshHistorySidebar()
+                    }
+                    Log.write("chat: sent workspace prompt \(prompt.count) chars")
+                } catch {
+                    self.root.appendAssistantNotice(self.message(for: error), error: true, retry: true)
+                    self.root.setStreaming(false)
+                }
+            }
+            return
+        }
+
         // The viewport is only materialised for the visible list, so it is the
         // one layer that still works for database windows and long pages.
         let viewport = tracker.pid.flatMap { pid -> String? in
@@ -1391,6 +1694,7 @@ extension PanelController {
                         preview: text,
                         modelID: (self.modelOverride ?? self.resolvedModel)?.id,
                         modelProvider: (self.modelOverride ?? self.resolvedModel)?.providerID))
+                    self.refreshHistorySidebar()
                 }
                 Log.write("chat: sent prompt \(prompt.count) chars (pageID=\(snapshot.pageID ?? "nil"), collectionID=\(snapshot.collectionID ?? "nil"), blockID=\(snapshot.blockID ?? "nil"), doc=\(includeDocument ? (snapshot.document?.count ?? 0) : 0), db=\(includeDatabase ? (snapshot.database?.count ?? 0) : 0), outline=\(includeOutline ? (snapshot.outline?.count ?? 0) : 0), viewport=\(sentViewport?.count ?? 0), lazyChars=\(decision.omittedLongDocumentChars ?? 0))")
             } catch {
@@ -1513,9 +1817,17 @@ extension PanelController {
         Log.write("panel: mode = \(agent) (\(isPlan ? "read-only" : "read & write"))")
     }
 
-    func applySettings(agent: String) {
+    func applySettings(agent: String, takeoverAIChat: Bool? = nil) {
         root.setAgent(agent)
         applyAgentMode(agent)
+        if let takeoverAIChat {
+            if !takeoverAIChat && canvasMode && canvasTriggeredByAIChat {
+                exitCanvas(userDismissed: false)
+            } else if takeoverAIChat && isOnAIChatRoute && !canvasMode {
+                canvasDismissedForAIChat = false
+                enterCanvas(triggeredByAIChat: true)
+            }
+        }
     }
 
     // MARK: - Session cleanup
@@ -1574,7 +1886,66 @@ extension PanelController {
         }
     }
 
-    // MARK: - Page scope
+    // MARK: - Page & Workspace scope
+
+    /// Switches the panel to the most recent Workspace-scoped session (`pageID == nil`),
+    /// used when entering Notion's `/chat` AI tab.
+    private func switchToWorkspaceSession() {
+        if activePageID == nil,
+           let wsID = workspaceSessionID,
+           chat.sessionID == wsID {
+            refreshHistorySidebar()
+            return
+        }
+        if chat.streaming { chat.stop() }
+        pageSwitchTask?.cancel()
+        chat.reset()
+        activePageID = nil
+        lastPageID = nil
+        lastCollectionID = nil
+        lastIsCollection = false
+        lastSentViewportByPage.removeAll()
+        forceFullDocumentNextTurn = false
+        attachments.removeAll()
+        root.clearAttachments()
+        pendingSelection = nil
+        root.setSelection(nil)
+        root.closeHistory()
+        root.setFooter(pageID: nil, blockID: nil)
+        root.setWorkspaceMode(true, recentPageTitle: lastVisitedPage?.title)
+        root.clearTranscript()
+
+        guard let sessionID = workspaceSessionID,
+              let record = registry.record(id: sessionID) else {
+            refreshHistorySidebar()
+            return
+        }
+        pageSwitchTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let messages = try await self.chat.fetchMessages(sessionID: sessionID)
+                guard !Task.isCancelled, self.isOnAIChatRoute else { return }
+                self.chat.adopt(sessionID: sessionID)
+                self.root.setAgent(record.agent)
+                self.chat.setReadOnly(record.agent == "plan")
+                if let modelID = record.modelID, let provider = record.modelProvider,
+                   self.root.applyModel(ModelRef(id: modelID, providerID: provider)) {
+                    self.modelOverride = ModelRef(id: modelID, providerID: provider)
+                }
+                self.root.replayMessages(messages)
+                self.refreshHistorySidebar()
+                Log.write("workspace: restored \(sessionID) (\(messages.count) messages)")
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.registry.remove(id: sessionID)
+                self.workspaceSessionID = self.registry.sorted.first(where: { $0.pageID == nil })?.id
+                self.chat.reset()
+                self.root.clearTranscript()
+                self.refreshHistorySidebar()
+                Log.write("workspace: \(sessionID) unavailable; starting fresh")
+            }
+        }
+    }
 
     /// scope=page: each page keeps its own session. Switching pages stops the
     /// current turn, replays the target page's latest session (if any) and
@@ -1676,7 +2047,11 @@ extension PanelController {
                 self.pageSwitchTask?.cancel()
                 self.activePageID = record.pageID
                 self.lastPageID = record.pageID
-                if let page = record.pageID { self.pageSessionIDs[page] = id }
+                if let page = record.pageID {
+                    self.pageSessionIDs[page] = id
+                } else {
+                    self.workspaceSessionID = id
+                }
                 self.chat.adopt(sessionID: id)
                 self.root.setAgent(record.agent)
                 self.chat.setReadOnly(record.agent == "plan")
@@ -1688,6 +2063,7 @@ extension PanelController {
                 self.root.appendAssistantNotice(L10n.t("history.replayed"))
                 if let pageID = record.pageID {
                     self.lastPageID = pageID
+                    self.root.setWorkspaceMode(false)
                     self.root.setFooterPageID(pageID)
                     // The page body may or may not still be in that session;
                     // stay gray and let Re-inject be explicit.
@@ -1698,7 +2074,11 @@ extension PanelController {
                     } else {
                         self.root.setContextState(.notInContext)
                     }
+                } else {
+                    self.root.setWorkspaceMode(true, recentPageTitle: self.lastVisitedPage?.title)
+                    self.root.setFooter(pageID: nil, blockID: nil)
                 }
+                self.refreshHistorySidebar()
                 self.registry.update(id: id) {
                     $0.updated = Date().timeIntervalSince1970
                     if $0.preview == nil,

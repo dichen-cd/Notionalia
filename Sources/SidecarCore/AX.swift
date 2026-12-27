@@ -100,6 +100,143 @@ public enum AX {
         return nil
     }
 
+    /// Returns Notion's main content pane in AX coordinates (top-left origin),
+    /// excluding the native top tab bar and any docked left navigation sidebar.
+    /// Bounded to a shallow walk (< 2ms); returns nil if the window is unavailable.
+    public static func contentCanvasFrame(pid: pid_t) -> CGRect? {
+        guard let window = focusedWindow(pid: pid),
+              let windowFrame = frame(window),
+              windowFrame.width > 80, windowFrame.height > 80 else {
+            return nil
+        }
+
+        let webArea = findWebArea(in: window)
+        let webFrame = webArea.flatMap(frame) ?? CGRect(
+            x: windowFrame.minX,
+            y: windowFrame.minY + 40,
+            width: windowFrame.width,
+            height: max(0, windowFrame.height - 40)
+        )
+        // Always keep Notion's top tab/title bar clear (~38pt minimum).
+        let topY = max(webFrame.minY, windowFrame.minY + 38)
+        let effectiveHeight = max(0, webFrame.maxY - topY)
+        guard webFrame.width >= 320, effectiveHeight >= 240 else { return nil }
+
+        var dockedSidebarMaxX: CGFloat?
+        if let webArea {
+            var stack: [(AXUIElement, Int)] = [(webArea, 0)]
+            var visited = 0
+            while let (element, depth) = stack.popLast() {
+                if visited >= 400 { break }
+                visited += 1
+                if depth > 12 { continue }
+
+                if depth > 0 {
+                    let title = string(element, kAXTitleAttribute as String) ?? ""
+                    let subrole = string(element, kAXSubroleAttribute as String) ?? ""
+                    let roleDesc = (string(element, kAXRoleDescriptionAttribute as String) ?? "").lowercased()
+                    let isSidebarCandidate = title == "Sidebar"
+                        || subrole == "AXLandmarkNavigation"
+                        || roleDesc == "navigation"
+                    if isSidebarCandidate, let f = frame(element) {
+                        // A docked sidebar sits flush with the web area's left
+                        // edge and spans almost its full height (unlike a hover peek).
+                        let flushLeft = abs(f.minX - webFrame.minX) <= 12
+                        let sensibleWidth = f.width >= 120 && f.width <= min(480, webFrame.width * 0.45)
+                        let fullHeight = f.height >= effectiveHeight * 0.80
+                        if flushLeft && sensibleWidth && fullHeight {
+                            if dockedSidebarMaxX == nil || f.maxX > dockedSidebarMaxX! {
+                                dockedSidebarMaxX = f.maxX
+                            }
+                            continue
+                        }
+                    }
+                }
+                for child in children(element).reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+
+        let leftX = dockedSidebarMaxX ?? webFrame.minX
+        let canvasWidth = webFrame.maxX - leftX
+        if canvasWidth >= 320 {
+            return CGRect(x: leftX, y: topY, width: canvasWidth, height: effectiveHeight)
+        }
+        return CGRect(x: webFrame.minX, y: topY, width: webFrame.width, height: effectiveHeight)
+    }
+
+    private static func isDialogElement(_ element: AXUIElement) -> Bool {
+        let r = role(element)
+        if r == "AXSheet" || r == "AXDialog" { return true }
+        let sub = string(element, kAXSubroleAttribute as String) ?? ""
+        if sub == "AXApplicationDialog" || sub == "AXDialog" { return true }
+        let desc = (string(element, kAXRoleDescriptionAttribute as String) ?? "").lowercased()
+        return desc.contains("dialog")
+    }
+
+    /// Detects whether Notion currently has a modal/hover overlay (such as
+    /// Quick Find / "Search or ask" ⌘K, Settings, or Trash) open over `canvasFrame`
+    /// (in AX top-left coordinates). Runs in < 1ms.
+    public static func hasContentOverlay(pid: pid_t, canvasFrame: CGRect) -> Bool {
+        guard canvasFrame.width > 0, canvasFrame.height > 0 else { return false }
+        let app = AXUIElementCreateApplication(pid)
+
+        // Signal 1: Focused element inside a dialog or focused input under our canvas.
+        if let focusedRef = attribute(app, kAXFocusedUIElementAttribute as String) {
+            let focused = focusedRef as! AXUIElement
+            let focusedRole = role(focused)
+            if ["AXTextField", "AXSearchField", "AXComboBox"].contains(focusedRole),
+               let f = frame(focused), f.width > 40, f.height > 12,
+               f.intersects(canvasFrame) {
+                return true
+            }
+            var current: AXUIElement? = focused
+            var steps = 0
+            while let el = current, steps < 10 {
+                steps += 1
+                if isDialogElement(el) {
+                    if let f = frame(el) {
+                        if f.width >= 120 && f.height >= 60 && f.intersects(canvasFrame) {
+                            return true
+                        }
+                    } else {
+                        return true
+                    }
+                }
+                if let parent = attribute(el, kAXParentAttribute as String) {
+                    current = (parent as! AXUIElement)
+                } else {
+                    break
+                }
+            }
+        }
+
+        // Signal 2: Shallow check of trailing children of AXWebArea where
+        // Notion mounts `.notion-overlay-container` for Settings, Trash, Search, etc.
+        guard let window = focusedWindow(pid: pid),
+              let webArea = findWebArea(in: window) else {
+            return false
+        }
+        let topChildren = children(webArea)
+        var stack: [(AXUIElement, Int)] = topChildren.suffix(4).reversed().map { ($0, 1) }
+        var visited = 0
+        while let (el, depth) = stack.popLast() {
+            if visited >= 120 { break }
+            visited += 1
+            if isDialogElement(el), let f = frame(el),
+               f.width >= 160, f.height >= 80, f.intersects(canvasFrame) {
+                return true
+            }
+            if depth < 6 {
+                for child in children(el).reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+        return false
+    }
+
     public struct FocusedBlockInfo: Sendable, Equatable {
         public let selectedText: String?
         public let blockText: String?

@@ -133,6 +133,17 @@ public struct VirtualState: Sendable {
         return allTabs.first(where: { BlockStore.normalizeTitle($0.title) == target })
     }
 
+    /// True when the Notion URL points at Notion's built-in AI full-page view
+    /// (`/chat`, `/ai`, or subpaths thereof).
+    public static func isAIChatURL(_ url: String) -> Bool {
+        guard let components = URLComponents(string: url),
+              let first = components.path.split(separator: "/").first else {
+            return false
+        }
+        let root = first.lowercased()
+        return root == "chat" || root == "ai"
+    }
+
     /// Parses Notion desktop/web URLs into page, peek (`?p=`), and block (`#`) UUIDs.
     /// Supports bare IDs, slugged titles (`My-Page-<32hex>`), query parameters (`?v=`, `?p=`),
     /// and block fragments (`#<32hex>`), while ignoring non-page routes such as `/chat`.

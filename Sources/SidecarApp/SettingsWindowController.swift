@@ -9,16 +9,17 @@ final class SettingsWindowController: NSObject {
     private let hotkeyField = NSTextField()
     private let agentPopup = NSPopUpButton()
     private let scopePopup = NSPopUpButton()
+    private let takeoverCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let loginCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
     private let versionLabel = NSTextField(labelWithString: "")
 
-    /// Returns an error string, or nil when saved: (hotkey, agent, scope, login).
-    var onSave: ((String, String, String, Bool) -> String?)?
+    /// Returns an error string, or nil when saved: (hotkey, agent, scope, takeoverAIChat, login).
+    var onSave: ((String, String, String, Bool, Bool) -> String?)?
 
     init(store: ConfigStore) {
         self.store = store
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 330),
                           styleMask: [.titled, .closable],
                           backing: .buffered, defer: false)
         super.init()
@@ -29,6 +30,7 @@ final class SettingsWindowController: NSObject {
         hotkeyField.stringValue = store.config.hotkey
         agentPopup.selectItem(at: store.config.agent.default == "build" ? 1 : 0)
         scopePopup.selectItem(at: store.config.session.scope == "global" ? 1 : 0)
+        takeoverCheck.state = store.config.panel.takeoverAIChat ? .on : .off
         loginCheck.state = LoginItem.isEnabled ? .on : .off
         statusLabel.stringValue = welcome ?? ""
         statusLabel.textColor = DesignTokens.textSecondary
@@ -58,6 +60,9 @@ final class SettingsWindowController: NSObject {
                                          L10n.t("settings.scope.global")])
         scopePopup.font = .systemFont(ofSize: 12.5)
 
+        takeoverCheck.title = L10n.t("settings.takeover_ai_chat")
+        takeoverCheck.font = .systemFont(ofSize: 12.5)
+
         loginCheck.title = L10n.t("settings.login")
         loginCheck.font = .systemFont(ofSize: 12.5)
 
@@ -75,6 +80,7 @@ final class SettingsWindowController: NSObject {
             row(label: L10n.t("settings.hotkey"), control: hotkeyField),
             row(label: L10n.t("settings.agent"), control: agentPopup),
             row(label: L10n.t("settings.scope"), control: scopePopup),
+            row(label: "", control: takeoverCheck),
             row(label: "", control: loginCheck),
         ])
         rows.orientation = .vertical
@@ -138,8 +144,9 @@ final class SettingsWindowController: NSObject {
         }
         let agent = agentPopup.indexOfSelectedItem == 1 ? "build" : "plan"
         let scope = scopePopup.indexOfSelectedItem == 1 ? "global" : "page"
+        let takeover = takeoverCheck.state == .on
         let login = loginCheck.state == .on
-        if let error = onSave?(hotkey, agent, scope, login) {
+        if let error = onSave?(hotkey, agent, scope, takeover, login) {
             statusLabel.stringValue = error
             statusLabel.textColor = DesignTokens.danger
         } else {
@@ -148,10 +155,12 @@ final class SettingsWindowController: NSObject {
         }
     }
 
-    func saveForSelfCheck(hotkey: String, agent: String, scope: String, login: Bool) {
+    func saveForSelfCheck(hotkey: String, agent: String, scope: String,
+                          takeoverAIChat: Bool = true, login: Bool) {
         hotkeyField.stringValue = hotkey
         agentPopup.selectItem(at: agent == "build" ? 1 : 0)
         scopePopup.selectItem(at: scope == "global" ? 1 : 0)
+        takeoverCheck.state = takeoverAIChat ? .on : .off
         loginCheck.state = login ? .on : .off
         saveTapped()
     }

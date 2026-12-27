@@ -917,6 +917,68 @@ do {
     }
 }
 
+print("== full-content canvas mode ==")
+do {
+    // 1. AI chat URL detection (/chat, /ai)
+    equal("detects /chat URL", VirtualState.isAIChatURL("https://app.notion.com/chat"), true)
+    equal("detects /chat with query", VirtualState.isAIChatURL("https://app.notion.com/chat?t=1"), true)
+    equal("detects /ai subpath", VirtualState.isAIChatURL("https://www.notion.so/ai/thread"), true)
+    equal("ignores normal page URL", VirtualState.isAIChatURL("https://app.notion.com/p/dichen/43d96060b89b80cd8b27e70d0e75d142"), false)
+    equal("ignores /home URL", VirtualState.isAIChatURL("https://app.notion.com/home"), false)
+
+    // 2. Canvas geometry: respects content pane (excluding top tab bar + left sidebar)
+    let screen = CGRect(x: 0, y: 0, width: 2560, height: 1415)
+    let notionWin = CGRect(x: 100, y: 100, width: 1400, height: 1000)
+    let contentPane = CGRect(x: 340, y: 100, width: 1160, height: 960)
+    let anchored = PanelPlacement.canvasPlacement(notionWindow: notionWin,
+                                                  contentCanvas: contentPane,
+                                                  screen: screen)
+    equal("canvas preserves left sidebar margin", anchored.frame.minX, 340)
+    equal("canvas preserves top tab bar margin", anchored.frame.maxY, 1060)
+    equal("canvas width matches content pane", anchored.frame.width, 1160)
+    equal("canvas height matches content pane", anchored.frame.height, 960)
+
+    // Fallback when AX content canvas is unavailable still leaves top tab bar uncovered.
+    let fallback = PanelPlacement.canvasPlacement(notionWindow: notionWin,
+                                                  contentCanvas: nil,
+                                                  screen: screen,
+                                                  tabBarInset: 40)
+    equal("canvas fallback leaves top 40pt tab bar", fallback.frame.maxY, 1060)
+    equal("canvas fallback matches notion width", fallback.frame.width, 1400)
+
+    // Clamps to screen bounds if Notion extends off-screen.
+    let offscreenNotion = CGRect(x: 1800, y: 100, width: 1200, height: 1000)
+    let clipped = PanelPlacement.canvasPlacement(notionWindow: offscreenNotion,
+                                                 contentCanvas: nil,
+                                                 screen: screen)
+    check("canvas clipped to screen right edge", clipped.frame.maxX <= screen.maxX + 0.5)
+
+    // 3. VisibilityPolicy: Canvas always hides when another app activates (even if pinned or typing).
+    equal("canvas hides on other app even when pinned",
+          VisibilityPolicy.onOtherAppActivated(pinned: true, visible: true,
+                                               isKeyWindow: true, inputFocused: true,
+                                               isCanvas: true),
+          .hide)
+    equal("hidden canvas stays hidden",
+          VisibilityPolicy.onOtherAppActivated(pinned: true, visible: false,
+                                               isKeyWindow: false, inputFocused: false,
+                                               isCanvas: true),
+          .stayHidden)
+
+    // 4. PromptBuilder emits [workspace] header in workspace mode with attachments.
+    let wsPrompt = PromptBuilder.build(
+        context: PromptContext(
+            attachments: [AttachmentContext(title: "Notionalia", pageID: "pg-1", markdown: "# Spec")],
+            workspaceMode: true
+        ),
+        userText: "summarize across workspace"
+    )
+    check("workspace prompt includes [workspace]", wsPrompt.contains("[workspace]"))
+    check("workspace prompt omits empty [page]", !wsPrompt.contains("[page]"))
+    check("workspace prompt keeps [attached]", wsPrompt.contains("[attached]"))
+    check("workspace prompt hints local search", wsPrompt.contains("notionalia_search_local"))
+}
+
 // MARK: - Summary
 
 print("")

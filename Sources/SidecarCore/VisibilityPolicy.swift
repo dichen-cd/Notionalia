@@ -21,8 +21,12 @@ public enum VisibilityPolicy {
     public static func onOtherAppActivated(pinned: Bool,
                                            visible: Bool,
                                            isKeyWindow: Bool,
-                                           inputFocused: Bool) -> Decision {
+                                           inputFocused: Bool,
+                                           isCanvas: Bool = false) -> Decision {
         if !visible { return .stayHidden }
+        // Full-content Canvas mode must never float on top of another app,
+        // even if the narrow sidebar had pin enabled.
+        if isCanvas { return .hide }
         if pinned { return .stayPinned }
         if isKeyWindow, inputFocused { return .stayTyping }
         return .hide
