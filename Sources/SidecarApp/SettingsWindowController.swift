@@ -48,32 +48,32 @@ final class SettingsWindowController: NSObject {
         window.isReleasedWhenClosed = false
 
         hotkeyField.placeholderString = L10n.t("settings.hotkey.hint")
-        hotkeyField.font = .systemFont(ofSize: 12.5)
+        hotkeyField.font = DesignTokens.uiFont()
         hotkeyField.translatesAutoresizingMaskIntoConstraints = false
         hotkeyField.widthAnchor.constraint(equalToConstant: 150).isActive = true
 
         agentPopup.addItems(withTitles: [L10n.t("settings.mode.plan"),
                                          L10n.t("settings.mode.build")])
-        agentPopup.font = .systemFont(ofSize: 12.5)
+        agentPopup.font = DesignTokens.uiFont()
 
         scopePopup.addItems(withTitles: [L10n.t("settings.scope.page"),
                                          L10n.t("settings.scope.global")])
-        scopePopup.font = .systemFont(ofSize: 12.5)
+        scopePopup.font = DesignTokens.uiFont()
 
         takeoverCheck.title = L10n.t("settings.takeover_ai_chat")
-        takeoverCheck.font = .systemFont(ofSize: 12.5)
+        takeoverCheck.font = DesignTokens.uiFont()
 
         loginCheck.title = L10n.t("settings.login")
-        loginCheck.font = .systemFont(ofSize: 12.5)
+        loginCheck.font = DesignTokens.uiFont()
 
-        statusLabel.font = .systemFont(ofSize: 11.5)
+        statusLabel.font = DesignTokens.secondaryFont()
         statusLabel.textColor = DesignTokens.textSecondary
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
 
         versionLabel.stringValue = L10n.t("settings.version", AppVersion.display)
-        versionLabel.font = .systemFont(ofSize: 10.5)
+        versionLabel.font = DesignTokens.captionFont()
         versionLabel.textColor = DesignTokens.textTertiary
 
         let rows = NSStackView(views: [
@@ -123,7 +123,7 @@ final class SettingsWindowController: NSObject {
 
     private func row(label: String, control: NSView) -> NSView {
         let name = NSTextField(labelWithString: label)
-        name.font = .systemFont(ofSize: 12.5)
+        name.font = DesignTokens.uiFont()
         name.textColor = DesignTokens.textSecondary
         name.alignment = .right
         name.translatesAutoresizingMaskIntoConstraints = false

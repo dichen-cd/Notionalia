@@ -7,6 +7,33 @@ enum DesignTokens {
     static let cornerRadius: CGFloat = 10
     static let controlRadius: CGFloat = 7
 
+    /// Typography scale matched to Notion Desktop and the web transcript
+    /// (`--fs-body: 15px` in `web/app.css`).
+    static let bodyFontSize: CGFloat = 15
+    static let uiFontSize: CGFloat = 14
+    static let secondaryFontSize: CGFloat = 13
+    static let captionFontSize: CGFloat = 12
+
+    static func bodyFont(weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: bodyFontSize, weight: weight)
+    }
+
+    static func uiFont(weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: uiFontSize, weight: weight)
+    }
+
+    static func secondaryFont(weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: secondaryFontSize, weight: weight)
+    }
+
+    static func captionFont(weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: captionFontSize, weight: weight)
+    }
+
+    static func monoFont(weight: NSFont.Weight = .regular) -> NSFont {
+        .monospacedSystemFont(ofSize: captionFontSize, weight: weight)
+    }
+
     static let background = NSColor(name: nil) { appearance in
         isDark(appearance) ? NSColor(srgbRed: 0.098, green: 0.098, blue: 0.098, alpha: 1)
                            : .white

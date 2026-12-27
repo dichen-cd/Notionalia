@@ -20,7 +20,8 @@
           "PingFang SC", "Hiragino Sans GB", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
   --fs-body: 15px;
-  --fs-ui: 12.5px;
+  --fs-ui: 14px;
+  --fs-caption: 12px;
   --lh-body: 1.6;
   --radius: 8px;
 }
@@ -112,18 +113,38 @@ html, body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
   text-align: center;
-  padding: 0 24px 40px;
+  padding: 0 24px 48px;
+}
+.empty-logo {
+  width: 58px;
+  height: 58px;
+  margin-bottom: 6px;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.10));
+}
+@media (prefers-color-scheme: dark) {
+  .empty-logo {
+    filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.45));
+  }
 }
 .empty-title {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--text-secondary);
+}
+.empty.canvas .empty-title {
+  font-size: 18px;
+  color: var(--text-strong);
 }
 .empty-subtitle {
   font-size: var(--fs-ui);
   color: var(--text-tertiary);
+  max-width: 480px;
+  line-height: 1.55;
 }
 
 /* ---------- messages ---------- */
@@ -142,7 +163,7 @@ html, body {
   border-radius: 10px;
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 14.5px;
+  font-size: var(--fs-body);
 }
 
 .msg.assistant {
@@ -227,7 +248,7 @@ html, body {
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   padding: 0;
   text-decoration: underline;
@@ -243,7 +264,7 @@ html, body {
   align-items: center;
   gap: 6px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-caption);
   color: var(--text-tertiary);
 }
 .live-tool .dot {
@@ -273,7 +294,7 @@ html, body {
   border-radius: 6px;
   background: var(--bg-tertiary);
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--fs-caption);
 }
 
 /* message actions */
@@ -289,7 +310,7 @@ html, body {
   background: transparent;
   color: var(--text-tertiary);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--fs-caption);
   padding: 1px 4px;
   border-radius: 4px;
   cursor: pointer;
@@ -307,7 +328,7 @@ html, body {
   background: var(--bg-secondary);
   color: var(--text-secondary);
   font-family: var(--font);
-  font-size: 11px;
+  font-size: var(--fs-caption);
   padding: 5px 10px;
   border-radius: 999px;
   box-shadow: 0 2px 8px rgba(0,0,0,.18);
@@ -386,7 +407,7 @@ html, body {
   justify-content: space-between;
   padding: 4px 8px 4px 12px;
   border-bottom: 1px solid var(--code-border);
-  font-size: 11px;
+  font-size: var(--fs-caption);
   color: var(--text-tertiary);
   text-transform: none;
 }
@@ -395,7 +416,7 @@ html, body {
   background: transparent;
   color: var(--text-tertiary);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--fs-caption);
   padding: 2px 6px;
   border-radius: 4px;
   cursor: pointer;
@@ -410,7 +431,7 @@ html, body {
 .codeblock pre code {
   background: none;
   padding: 0;
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.55;
 }
 
@@ -448,7 +469,7 @@ html, body {
 
 .tools {
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-tertiary);
 }
 .tools summary {
@@ -464,7 +485,7 @@ html, body {
   align-items: baseline;
   min-width: 0;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-caption);
 }
 .tool-name { color: var(--text-secondary); flex: 0 0 auto; }
 .tool-summary {
@@ -482,7 +503,7 @@ html, body {
 
 .reasoning {
   margin: 0 0 8px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   color: var(--text-tertiary);
 }
 .reasoning summary {
@@ -505,7 +526,7 @@ html, body {
   flex: 0 0 auto;
   padding: 0 16px 6px;
   text-align: right;
-  font-size: 10.5px;
+  font-size: var(--fs-caption);
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }

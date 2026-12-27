@@ -34,7 +34,7 @@ final class ModelPickerViewController: NSViewController, NSTableViewDataSource,
 
     override func loadView() {
         searchField.placeholderString = L10n.t("picker.search")
-        searchField.font = .systemFont(ofSize: 12)
+        searchField.font = DesignTokens.uiFont()
         searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -42,7 +42,7 @@ final class ModelPickerViewController: NSViewController, NSTableViewDataSource,
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
         tableView.headerView = nil
-        tableView.rowHeight = 28
+        tableView.rowHeight = 32
         tableView.intercellSpacing = NSSize(width: 0, height: 1)
         tableView.backgroundColor = .clear
         tableView.allowsMultipleSelection = false
@@ -130,16 +130,16 @@ final class ModelPickerViewController: NSViewController, NSTableViewDataSource,
         let title = NSMutableAttributedString()
         if selected {
             title.append(NSAttributedString(string: "✓ ", attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .font: DesignTokens.secondaryFont(weight: .semibold),
                 .foregroundColor: DesignTokens.accent,
             ]))
         }
         title.append(NSAttributedString(string: entry.title, attributes: [
-            .font: NSFont.systemFont(ofSize: 12.5),
+            .font: DesignTokens.uiFont(),
             .foregroundColor: DesignTokens.textPrimary,
         ]))
         title.append(NSAttributedString(string: "  " + entry.provider, attributes: [
-            .font: NSFont.systemFont(ofSize: 10.5),
+            .font: DesignTokens.captionFont(),
             .foregroundColor: DesignTokens.textTertiary,
         ]))
         label.attributedStringValue = title

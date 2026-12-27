@@ -489,12 +489,22 @@
     state.usageEl.hidden = !text;
   }
 
-  function configure(cfg) {
-    state.cfg = cfg || {};
+  function setEmptyState(titleText, subtitleText, showLogo) {
+    var empty = document.getElementById('empty');
+    var logo = document.getElementById('empty-logo');
     var title = document.getElementById('empty-title');
     var subtitle = document.getElementById('empty-subtitle');
-    if (title && cfg.emptyTitle) title.textContent = cfg.emptyTitle;
-    if (subtitle && cfg.emptySubtitle) subtitle.textContent = cfg.emptySubtitle;
+    if (title && titleText) title.textContent = titleText;
+    if (subtitle && subtitleText) subtitle.textContent = subtitleText;
+    if (typeof showLogo === 'boolean') {
+      if (logo) logo.hidden = !showLogo;
+      if (empty) empty.classList.toggle('canvas', showLogo);
+    }
+  }
+
+  function configure(cfg) {
+    state.cfg = cfg || {};
+    setEmptyState(cfg && cfg.emptyTitle, cfg && cfg.emptySubtitle);
     var jump = document.getElementById('jump');
     if (jump && cfg.jump) jump.textContent = cfg.jump;
     if (cfg.appearance) document.documentElement.dataset.appearance = cfg.appearance;
@@ -504,6 +514,7 @@
     if (!op || !op.op) return;
     switch (op.op) {
       case 'configure': configure(op.config); break;
+      case 'emptyState': setEmptyState(op.title, op.subtitle, op.showLogo); break;
       case 'clear': clearAll(); updateJump(); break;
       case 'user': addUser(op.text || ''); break;
       case 'assistantStart': startAssistant(); break;

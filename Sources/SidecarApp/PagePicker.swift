@@ -27,12 +27,12 @@ final class PagePickerViewController: NSViewController, NSTableViewDataSource,
 
     override func loadView() {
         searchField.placeholderString = L10n.t("picker.pages.placeholder")
-        searchField.font = .systemFont(ofSize: 12)
+        searchField.font = DesignTokens.uiFont()
         searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
         tableView.headerView = nil
-        tableView.rowHeight = 28
+        tableView.rowHeight = 32
         tableView.intercellSpacing = NSSize(width: 0, height: 1)
         tableView.backgroundColor = .clear
         tableView.addTableColumn(NSTableColumn(identifier: .init("page")))
@@ -48,7 +48,7 @@ final class PagePickerViewController: NSViewController, NSTableViewDataSource,
         scroll.autohidesScrollers = true
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        emptyLabel.font = .systemFont(ofSize: 11.5)
+        emptyLabel.font = DesignTokens.secondaryFont()
         emptyLabel.textColor = DesignTokens.textTertiary
         emptyLabel.isHidden = true
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -108,14 +108,14 @@ final class PagePickerViewController: NSViewController, NSTableViewDataSource,
 
         let symbolName = item.isDatabase ? "tablecells" : "doc.text"
         let icon = NSImageView()
-        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .regular)
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(config)
         icon.contentTintColor = DesignTokens.textTertiary
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(labelWithString: item.title)
-        label.font = .systemFont(ofSize: 12.5)
+        label.font = DesignTokens.uiFont()
         label.textColor = DesignTokens.textPrimary
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false

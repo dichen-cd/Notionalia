@@ -144,6 +144,10 @@ final class TranscriptWebView: NSView, WKScriptMessageHandler {
 
     func clear() { perform(["op": "clear"]) }
 
+    func setEmptyState(title: String, subtitle: String, showLogo: Bool = false) {
+        perform(["op": "emptyState", "title": title, "subtitle": subtitle, "showLogo": showLogo])
+    }
+
     func appendUser(_ text: String) { perform(["op": "user", "text": text]) }
 
     func discardAssistant() { perform(["op": "discardAssistant"]) }
@@ -235,7 +239,7 @@ final class TranscriptWebView: NSView, WKScriptMessageHandler {
     static func assetReport() -> (files: Int, missing: [String]) {
         guard let directory = webDirectory() else { return (0, ["web directory"]) }
         let required = [
-            "index.html", "app.css", "app.js", "opencode.svg",
+            "index.html", "app.css", "app.js", "opencode.svg", "notionalia.svg",
             "vendor/markdown-it.min.js", "vendor/highlight.min.js",
             "vendor/katex.min.js", "vendor/katex.min.css",
             "vendor/fonts/KaTeX_Main-Regular.woff2",

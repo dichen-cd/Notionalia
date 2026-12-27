@@ -26,7 +26,7 @@ final class GrowingTextView: NSTextView {
         guard let storage = textStorage else { return }
         let range = selectedRange()
         let text = "@\(title) "
-        let font = self.font ?? .systemFont(ofSize: 14)
+        let font = self.font ?? DesignTokens.bodyFont()
         let base: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: DesignTokens.textPrimary,
@@ -35,7 +35,7 @@ final class GrowingTextView: NSTextView {
         let mentionRange = NSRange(location: 0, length: ("@\(title)" as NSString).length)
         attributed.addAttributes([
             .foregroundColor: DesignTokens.accent,
-            .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+            .font: DesignTokens.bodyFont(weight: .medium),
         ], range: mentionRange)
         storage.replaceCharacters(in: range, with: attributed)
         let end = range.location + (text as NSString).length
@@ -78,7 +78,7 @@ final class AttachmentChip: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 11)
+        label.font = DesignTokens.secondaryFont()
         label.textColor = DesignTokens.textSecondary
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -88,14 +88,14 @@ final class AttachmentChip: NSView {
         close.bezelStyle = .inline
         close.isBordered = false
         close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 7, weight: .semibold))
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .semibold))
         close.contentTintColor = DesignTokens.textTertiary
         close.toolTip = L10n.t("attachments.remove")
         close.translatesAutoresizingMaskIntoConstraints = false
 
         [label, close].forEach(addSubview)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 24),
+            heightAnchor.constraint(equalToConstant: 26),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
             label.widthAnchor.constraint(lessThanOrEqualToConstant: 170),
@@ -454,7 +454,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         newButton.imagePosition = .imageLeading
         newButton.bezelStyle = .inline
         newButton.isBordered = false
-        newButton.font = .systemFont(ofSize: 12)
+        newButton.font = DesignTokens.uiFont()
         newButton.contentTintColor = .secondaryLabelColor
         newButton.toolTip = L10n.t("header.new.tooltip")
         newButton.target = self
@@ -519,7 +519,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         ])
 
         pageLabel.stringValue = L10n.t("context.no_page")
-        pageLabel.font = .systemFont(ofSize: 12.5)
+        pageLabel.font = DesignTokens.uiFont()
         pageLabel.textColor = .tertiaryLabelColor
         pageLabel.lineBreakMode = .byTruncatingTail
         pageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -527,7 +527,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
         attachRecentButton.bezelStyle = .inline
         attachRecentButton.isBordered = false
-        attachRecentButton.font = .systemFont(ofSize: 10.5, weight: .medium)
+        attachRecentButton.font = DesignTokens.captionFont(weight: .medium)
         attachRecentButton.contentTintColor = DesignTokens.accent
         attachRecentButton.wantsLayer = true
         attachRecentButton.layer?.backgroundColor = DesignTokens.surface.cgColor
@@ -540,7 +540,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         attachRecentButton.action = #selector(attachRecentTapped)
         attachRecentButton.isHidden = true
         attachRecentButton.translatesAutoresizingMaskIntoConstraints = false
-        attachRecentButton.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        attachRecentButton.heightAnchor.constraint(equalToConstant: 23).isActive = true
         attachRecentButton.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
 
         let titleGroup = NSStackView(views: [pageLabel, attachRecentButton])
@@ -563,7 +563,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         bar.translatesAutoresizingMaskIntoConstraints = false
         [pageDot, pageIcon, titleGroup, contextChip].forEach(bar.addSubview)
         NSLayoutConstraint.activate([
-            bar.heightAnchor.constraint(equalToConstant: 30),
+            bar.heightAnchor.constraint(equalToConstant: 34),
             pageDot.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
             pageDot.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             pageIcon.leadingAnchor.constraint(equalTo: pageDot.trailingAnchor, constant: 6),
@@ -577,7 +577,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         addSubview(bar)
         expandedViews.append(bar)
         contextBar = bar
-        contextHeight = bar.heightAnchor.constraint(equalToConstant: 30)
+        contextHeight = bar.heightAnchor.constraint(equalToConstant: 34)
         contextHeight.isActive = true
 
         // Selection row
@@ -586,7 +586,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         icon.contentTintColor = .tertiaryLabelColor
         icon.translatesAutoresizingMaskIntoConstraints = false
 
-        selectionLabel.font = .systemFont(ofSize: 12)
+        selectionLabel.font = DesignTokens.uiFont()
         selectionLabel.textColor = .secondaryLabelColor
         selectionLabel.lineBreakMode = .byTruncatingTail
         selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -613,7 +613,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             pill.tag = index
             pill.bezelStyle = .inline
             pill.isBordered = false
-            pill.font = .systemFont(ofSize: 10.5, weight: .medium)
+            pill.font = DesignTokens.captionFont(weight: .medium)
             pill.contentTintColor = action.buildOnly ? .systemOrange : DesignTokens.accent
             pill.wantsLayer = true
             pill.layer?.backgroundColor = DesignTokens.surface.cgColor
@@ -623,7 +623,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             pill.toolTip = action.subtitle
             pill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             pill.translatesAutoresizingMaskIntoConstraints = false
-            pill.heightAnchor.constraint(equalToConstant: 20).isActive = true
+            pill.heightAnchor.constraint(equalToConstant: 23).isActive = true
             selectionActionsStack.addArrangedSubview(pill)
             selectionActionButtons.append((action, pill))
         }
@@ -709,7 +709,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
         inputTextView.isRichText = false
         inputTextView.drawsBackground = false
-        inputTextView.font = .systemFont(ofSize: 14)
+        inputTextView.font = DesignTokens.bodyFont()
         inputTextView.textColor = DesignTokens.textPrimary
         inputTextView.insertionPointColor = DesignTokens.accent
         inputTextView.textContainerInset = .zero
@@ -738,7 +738,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         inputScroll.documentView = inputTextView
         inputScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        inputPlaceholder.font = .systemFont(ofSize: 14)
+        inputPlaceholder.font = DesignTokens.bodyFont()
         inputPlaceholder.textColor = DesignTokens.textTertiary
         inputPlaceholder.lineBreakMode = .byTruncatingTail
         inputPlaceholder.isEnabled = false
@@ -891,7 +891,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         attachmentStack.spacing = 6
         attachmentStack.translatesAutoresizingMaskIntoConstraints = false
 
-        attachmentTokens.font = .systemFont(ofSize: 10.5)
+        attachmentTokens.font = DesignTokens.captionFont()
         attachmentTokens.textColor = DesignTokens.textTertiary
         attachmentTokens.alignment = .right
         attachmentTokens.setContentHuggingPriority(.required, for: .horizontal)
@@ -938,7 +938,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         let chip = AttachmentChip(id: id, title: title)
         chip.onRemove = { [weak self] id in self?.onAttachmentRemove?(id) }
         attachmentStack.addArrangedSubview(chip)
-        attachmentHeight.constant = 30
+        attachmentHeight.constant = 34
         attachmentBar.isHidden = false
     }
 
@@ -1028,7 +1028,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         toolSpinner.isDisplayedWhenStopped = false
         toolSpinner.translatesAutoresizingMaskIntoConstraints = false
 
-        toolLabel.font = .systemFont(ofSize: 11.5)
+        toolLabel.font = DesignTokens.secondaryFont()
         toolLabel.textColor = DesignTokens.textSecondary
         toolLabel.lineBreakMode = .byTruncatingTail
         toolLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1086,12 +1086,12 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         permissionTitle.stringValue = L10n.t("permission.title")
-        permissionTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        permissionTitle.font = DesignTokens.uiFont(weight: .semibold)
         permissionTitle.textColor = DesignTokens.textPrimary
         permissionTitle.lineBreakMode = .byTruncatingTail
         permissionTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        permissionTool.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        permissionTool.font = DesignTokens.monoFont()
         permissionTool.textColor = DesignTokens.textSecondary
         permissionTool.lineBreakMode = .byTruncatingTail
         permissionTool.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1114,7 +1114,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         for button in [permissionAllowButton, permissionAlwaysButton, permissionDenyButton] {
             button.bezelStyle = .inline
             button.isBordered = false
-            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.font = DesignTokens.secondaryFont(weight: .medium)
             button.translatesAutoresizingMaskIntoConstraints = false
         }
         permissionAllowButton.contentTintColor = DesignTokens.accent
@@ -1138,7 +1138,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         permissionPreviewBox.isHidden = true
         permissionPreviewBox.translatesAutoresizingMaskIntoConstraints = false
 
-        permissionPreviewLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        permissionPreviewLabel.font = DesignTokens.monoFont()
         permissionPreviewLabel.textColor = DesignTokens.textSecondary
         permissionPreviewLabel.maximumNumberOfLines = 8
         permissionPreviewLabel.lineBreakMode = .byTruncatingTail
@@ -1206,7 +1206,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     private static func formatDiffPreview(_ lines: [String]) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        let font = DesignTokens.monoFont()
         for (i, line) in lines.prefix(8).enumerated() {
             let color: NSColor
             if line.hasPrefix("+ ") {
@@ -1248,7 +1248,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         footerButton.bezelStyle = .inline
         footerButton.isBordered = false
         footerButton.alignment = .left
-        footerButton.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        footerButton.font = DesignTokens.monoFont()
         footerButton.contentTintColor = .tertiaryLabelColor
         footerButton.target = self
         footerButton.action = #selector(copyFooter)
@@ -1277,7 +1277,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustBar.translatesAutoresizingMaskIntoConstraints = false
 
         trustLabel.stringValue = L10n.t("onboarding.accessibility")
-        trustLabel.font = .systemFont(ofSize: 11.5)
+        trustLabel.font = DesignTokens.secondaryFont()
         trustLabel.textColor = .labelColor
         trustLabel.lineBreakMode = .byWordWrapping
         trustLabel.maximumNumberOfLines = 2
@@ -1291,7 +1291,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustButton.title = L10n.t("onboarding.open_settings")
         trustButton.bezelStyle = .inline
         trustButton.isBordered = false
-        trustButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        trustButton.font = DesignTokens.secondaryFont(weight: .medium)
         trustButton.contentTintColor = .controlAccentColor
         trustButton.target = self
         trustButton.action = #selector(openAccessibilityTapped)
@@ -1319,7 +1319,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardBar.translatesAutoresizingMaskIntoConstraints = false
 
         guardLabel.stringValue = L10n.t("guard.warning")
-        guardLabel.font = .systemFont(ofSize: 11.5)
+        guardLabel.font = DesignTokens.secondaryFont()
         guardLabel.textColor = .labelColor
         guardLabel.lineBreakMode = .byWordWrapping
         guardLabel.maximumNumberOfLines = 3
@@ -1330,7 +1330,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardButton.title = L10n.t("guard.fix")
         guardButton.bezelStyle = .inline
         guardButton.isBordered = false
-        guardButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        guardButton.font = DesignTokens.secondaryFont(weight: .medium)
         guardButton.contentTintColor = .controlAccentColor
         guardButton.target = self
         guardButton.action = #selector(repairGuardTapped)
@@ -1358,7 +1358,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         capsuleButton.imagePosition = .imageLeading
         capsuleButton.bezelStyle = .inline
         capsuleButton.isBordered = false
-        capsuleButton.font = .systemFont(ofSize: 12, weight: .medium)
+        capsuleButton.font = DesignTokens.uiFont(weight: .medium)
         capsuleButton.contentTintColor = .labelColor
         capsuleButton.toolTip = L10n.t("capsule.tooltip")
         capsuleButton.cell?.lineBreakMode = .byTruncatingTail
@@ -1396,7 +1396,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         inner.translatesAutoresizingMaskIntoConstraints = false
 
         let heading = NSTextField(labelWithString: L10n.t("history.title"))
-        heading.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        heading.font = DesignTokens.secondaryFont(weight: .semibold)
         heading.textColor = DesignTokens.textSecondary
         heading.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1688,7 +1688,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .right
         contextChip.attributedTitle = NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+            .font: DesignTokens.captionFont(weight: .medium),
             .foregroundColor: color,
             .paragraphStyle: paragraph,
         ])
@@ -1738,13 +1738,13 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         contextPopover?.performClose(nil)
 
         let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.font = DesignTokens.uiFont(weight: .semibold)
         titleLabel.textColor = DesignTokens.textPrimary
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
 
         let subtitleLabel = NSTextField(wrappingLabelWithString: subtitle)
-        subtitleLabel.font = .systemFont(ofSize: 11)
+        subtitleLabel.font = DesignTokens.secondaryFont()
         subtitleLabel.textColor = DesignTokens.textSecondary
         subtitleLabel.maximumNumberOfLines = 3
 
@@ -1755,7 +1755,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         for button in [reinject, fresh] {
             button.bezelStyle = .inline
             button.isBordered = false
-            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.font = DesignTokens.secondaryFont(weight: .medium)
             button.contentTintColor = DesignTokens.accent
         }
 
@@ -1807,18 +1807,18 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         } else {
             selectionLabel.stringValue = trimmed.replacingOccurrences(of: "\n", with: " ")
             selectionRow.isHidden = false
-            selectionHeight.constant = 52
+            selectionHeight.constant = 58
         }
     }
 
     func showTrustBanner(_ visible: Bool) {
         trustBar.isHidden = !visible
-        trustHeight.constant = visible ? 46 : 0
+        trustHeight.constant = visible ? 50 : 0
     }
 
     func showGuardBanner(_ visible: Bool) {
         guardBar.isHidden = !visible
-        guardHeight.constant = visible ? 54 : 0
+        guardHeight.constant = visible ? 58 : 0
     }
 
     func setCollapsed(_ collapsed: Bool) {
@@ -1876,6 +1876,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             NSLayoutConstraint.activate(narrowInputConstraints)
         }
         updateHistorySidebarWidthForBounds()
+        updateEmptyState()
         needsLayout = true
     }
 
@@ -1919,6 +1920,28 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             attachRecentButton.isHidden = true
             inputPlaceholder.stringValue = L10n.t("input.placeholder")
         }
+        updateEmptyState()
+    }
+
+    private func updateEmptyState() {
+        let titleKey: String
+        let subtitleKey: String
+        if isWorkspaceMode && isCanvasMode {
+            titleKey = "empty.workspace.canvas.title"
+            subtitleKey = "empty.workspace.canvas.subtitle"
+        } else if isWorkspaceMode {
+            titleKey = "empty.workspace.title"
+            subtitleKey = "empty.workspace.subtitle"
+        } else if isCanvasMode {
+            titleKey = "empty.canvas.title"
+            subtitleKey = "empty.canvas.subtitle"
+        } else {
+            titleKey = "empty.title"
+            subtitleKey = "empty.subtitle"
+        }
+        transcriptWeb.setEmptyState(title: L10n.t(titleKey),
+                                    subtitle: L10n.t(subtitleKey),
+                                    showLogo: isCanvasMode)
     }
 
     func updateHistorySidebar(_ records: [PanelSessionRecord], currentID: String?) {
@@ -1929,7 +1952,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         sidebarRecords = records
         if records.isEmpty {
             let empty = NSTextField(labelWithString: L10n.t("history.empty"))
-            empty.font = .systemFont(ofSize: 11)
+            empty.font = DesignTokens.secondaryFont()
             empty.textColor = DesignTokens.textTertiary
             historySidebarStack.addArrangedSubview(empty)
             return
@@ -1955,14 +1978,14 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             row.translatesAutoresizingMaskIntoConstraints = false
 
             let title = NSTextField(labelWithString: label)
-            title.font = .systemFont(ofSize: 12, weight: isCurrent ? .semibold : .regular)
+            title.font = DesignTokens.uiFont(weight: isCurrent ? .semibold : .regular)
             title.textColor = isCurrent ? DesignTokens.accent : DesignTokens.textPrimary
             title.lineBreakMode = .byTruncatingTail
             title.translatesAutoresizingMaskIntoConstraints = false
 
             let subtitleText = [pageName, relativeTime(record.updated)].joined(separator: " · ")
             let subtitle = NSTextField(labelWithString: subtitleText)
-            subtitle.font = .systemFont(ofSize: 10)
+            subtitle.font = DesignTokens.captionFont()
             subtitle.textColor = DesignTokens.textTertiary
             subtitle.lineBreakMode = .byTruncatingTail
             subtitle.translatesAutoresizingMaskIntoConstraints = false
@@ -1987,7 +2010,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             [title, subtitle, hit, remove].forEach(row.addSubview)
             NSLayoutConstraint.activate([
                 row.widthAnchor.constraint(equalToConstant: 210),
-                row.heightAnchor.constraint(equalToConstant: 38),
+                row.heightAnchor.constraint(equalToConstant: 44),
                 title.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 6),
                 title.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -4),
                 title.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
@@ -2057,14 +2080,14 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         historyRecords = groupedRecords
 
         let titleLabel = NSTextField(labelWithString: L10n.t("history.title"))
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.font = DesignTokens.uiFont(weight: .semibold)
         titleLabel.textColor = DesignTokens.textPrimary
 
         var rows: [NSView] = [titleLabel]
         var groupCount = 0
         if groupedRecords.isEmpty {
             let empty = NSTextField(labelWithString: L10n.t("history.empty"))
-            empty.font = .systemFont(ofSize: 11)
+            empty.font = DesignTokens.secondaryFont()
             empty.textColor = DesignTokens.textTertiary
             rows.append(empty)
         } else {
@@ -2073,12 +2096,12 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                 let pageName = pageLabel(record)
                 if pageName != lastGroupTitle {
                     let header = NSTextField(labelWithString: pageName)
-                    header.font = .systemFont(ofSize: 10.5, weight: .medium)
+                    header.font = DesignTokens.captionFont(weight: .medium)
                     header.textColor = DesignTokens.textTertiary
                     header.lineBreakMode = .byTruncatingTail
                     header.translatesAutoresizingMaskIntoConstraints = false
                     header.widthAnchor.constraint(equalToConstant: 272).isActive = true
-                    header.heightAnchor.constraint(equalToConstant: 22).isActive = true
+                    header.heightAnchor.constraint(equalToConstant: 24).isActive = true
                     rows.append(header)
                     lastGroupTitle = pageName
                     groupCount += 1
@@ -2097,7 +2120,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                     label = L10n.t("history.untitled")
                 }
                 let title = NSTextField(labelWithString: (isCurrent ? "● " : "") + label)
-                title.font = .systemFont(ofSize: 12.5, weight: isCurrent ? .semibold : .regular)
+                title.font = DesignTokens.uiFont(weight: isCurrent ? .semibold : .regular)
                 title.textColor = isCurrent ? DesignTokens.accent : DesignTokens.textPrimary
                 title.lineBreakMode = .byTruncatingTail
                 title.translatesAutoresizingMaskIntoConstraints = false
@@ -2108,7 +2131,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                 let metaText = [record.agent, model, relativeTime(record.updated)]
                     .compactMap { $0 }.joined(separator: " · ")
                 let meta = NSTextField(labelWithString: metaText)
-                meta.font = .systemFont(ofSize: 10.5)
+                meta.font = DesignTokens.captionFont()
                 meta.textColor = DesignTokens.textTertiary
                 meta.lineBreakMode = .byTruncatingTail
                 meta.translatesAutoresizingMaskIntoConstraints = false
@@ -2133,7 +2156,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                 [title, meta, hit, remove].forEach(row.addSubview)
                 NSLayoutConstraint.activate([
                     row.widthAnchor.constraint(equalToConstant: 272),
-                    row.heightAnchor.constraint(equalToConstant: 40),
+                    row.heightAnchor.constraint(equalToConstant: 46),
                     title.leadingAnchor.constraint(equalTo: row.leadingAnchor),
                     title.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -4),
                     title.topAnchor.constraint(equalTo: row.topAnchor, constant: 2),

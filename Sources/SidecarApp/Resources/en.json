@@ -166,5 +166,11 @@
   "context.tip.workspace": "Full-page workspace mode. Use @ to attach pages or ask across your workspace.",
   "context.attach_recent": "+ %@",
   "context.attach_recent.tooltip": "Attach recently viewed page: %@",
-  "input.workspace.placeholder": "Ask across your Notion workspace, or type @ to attach pages…"
+  "input.workspace.placeholder": "Ask across your Notion workspace, or type @ to attach pages…",
+  "empty.workspace.canvas.title": "Notion AI is handled by Notionalia.",
+  "empty.workspace.canvas.subtitle": "Notionalia has taken over this Notion AI tab (/chat). Ask across your workspace, type @ to attach pages, or turn off takeover in Settings.",
+  "empty.workspace.title": "Ask across your Notion workspace.",
+  "empty.workspace.subtitle": "Type @ to attach pages or databases, or press ⌘⇧F to expand.",
+  "empty.canvas.title": "Ask about this page or workspace.",
+  "empty.canvas.subtitle": "Type @ to attach pages or databases, or press Esc to return to the sidebar."
 }

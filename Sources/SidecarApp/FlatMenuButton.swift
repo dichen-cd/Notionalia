@@ -42,10 +42,10 @@ final class FlatMenuButton: NSButton {
         bezelStyle = .inline
         isBordered = false
         setButtonType(.momentaryChange)
-        font = .systemFont(ofSize: 12)
+        font = DesignTokens.uiFont()
         contentTintColor = DesignTokens.textSecondary
         let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .semibold))
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold))
         image = chevron
         imagePosition = .imageTrailing
         imageHugsTitle = true

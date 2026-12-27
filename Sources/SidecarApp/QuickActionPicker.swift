@@ -15,12 +15,12 @@ final class QuickActionPickerViewController: NSViewController, NSTableViewDataSo
 
     override func loadView() {
         searchField.placeholderString = L10n.t("quick.search_placeholder")
-        searchField.font = .systemFont(ofSize: 12)
+        searchField.font = DesignTokens.uiFont()
         searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
         tableView.headerView = nil
-        tableView.rowHeight = 40
+        tableView.rowHeight = 46
         tableView.intercellSpacing = NSSize(width: 0, height: 1)
         tableView.backgroundColor = .clear
         tableView.addTableColumn(NSTableColumn(identifier: .init("action")))
@@ -85,12 +85,12 @@ final class QuickActionPickerViewController: NSViewController, NSTableViewDataSo
         let cell = NSTableCellView()
 
         let cmd = NSTextField(labelWithString: action.command)
-        cmd.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+        cmd.font = DesignTokens.monoFont(weight: .semibold)
         cmd.textColor = DesignTokens.accent
         cmd.setContentHuggingPriority(.required, for: .horizontal)
 
         let title = NSTextField(labelWithString: action.title)
-        title.font = .systemFont(ofSize: 12, weight: .medium)
+        title.font = DesignTokens.uiFont(weight: .medium)
         title.textColor = DesignTokens.textPrimary
         title.lineBreakMode = .byTruncatingTail
 
@@ -100,7 +100,7 @@ final class QuickActionPickerViewController: NSViewController, NSTableViewDataSo
         top.alignment = .firstBaseline
 
         let sub = NSTextField(labelWithString: action.subtitle)
-        sub.font = .systemFont(ofSize: 10.5)
+        sub.font = DesignTokens.captionFont()
         sub.textColor = DesignTokens.textTertiary
         sub.lineBreakMode = .byTruncatingTail
 
