@@ -172,5 +172,21 @@
   "empty.workspace.title": "Ask across your Notion workspace.",
   "empty.workspace.subtitle": "Type @ to attach pages or databases, or press ⌘⇧F to expand.",
   "empty.canvas.title": "Ask about this page or workspace.",
-  "empty.canvas.subtitle": "Type @ to attach pages or databases, or press Esc to return to the sidebar."
+  "empty.canvas.subtitle": "Type @ to attach pages or databases, or press Esc to return to the sidebar.",
+  "header.sidebar.tooltip": "Toggle history sidebar",
+  "header.more.tooltip": "More options",
+  "composer.attach.tooltip": "Attach a page or database (@)",
+  "mode.plan": "Plan",
+  "mode.build": "Build",
+  "model.auto": "Auto",
+  "model.auto_with": "Auto (%@)",
+  "picker.models.auto_desc": "Uses OpenCode server default",
+  "picker.models.auto_desc_with": "Uses OpenCode default · %@",
+  "picker.models.pinned": "Pinned",
+  "picker.models.all": "All models",
+  "hero.suggest.search": "Search workspace",
+  "hero.suggest.search.prompt": "Search my Notion workspace for ",
+  "hero.suggest.recent": "Summarize recent",
+  "hero.suggest.recent.prompt": "Summarize my recent notes in Notion",
+  "hero.suggest.attach": "Attach page"
 }

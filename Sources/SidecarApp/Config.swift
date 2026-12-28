@@ -100,6 +100,7 @@ public struct SidecarConfig: Codable {
         public var side = "right"
         public var pinned = false
         public var takeoverAIChat = true
+        public var historySidebarWidth: Double = 280
         public init() {}
         public init(from decoder: Decoder) throws {
             self.init()
@@ -113,6 +114,7 @@ public struct SidecarConfig: Codable {
             side = c.value(.side, side)
             pinned = c.value(.pinned, pinned)
             takeoverAIChat = c.value(.takeoverAIChat, takeoverAIChat)
+            historySidebarWidth = c.value(.historySidebarWidth, historySidebarWidth)
         }
 
         public var geometry: PanelGeometry {

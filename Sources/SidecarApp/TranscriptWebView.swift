@@ -210,6 +210,16 @@ final class TranscriptWebView: NSView, WKScriptMessageHandler {
 
     func setStreaming(_ streaming: Bool) { perform(["op": "streaming", "on": streaming]) }
 
+    /// Synchronizes the WebView's centered reading column width with the
+    /// native Canvas composer width (`nil` restores full-width sidebar mode).
+    func setColumnWidth(_ width: CGFloat?) {
+        if let width {
+            perform(["op": "columnWidth", "width": Int(round(width))])
+        } else {
+            perform(["op": "columnWidth", "width": NSNull()])
+        }
+    }
+
     func clickMessageCopy() {
         let script = "var b=document.querySelector('.msg-copy'); if(!b) 'missing'; else { b.click(); 'clicked' }"
         webView.evaluateJavaScript(script) { result, error in

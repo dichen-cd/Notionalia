@@ -510,6 +510,17 @@
     if (cfg.appearance) document.documentElement.dataset.appearance = cfg.appearance;
   }
 
+  function setColumnWidth(width) {
+    var root = document.documentElement;
+    if (typeof width === 'number' && width > 0) {
+      root.style.setProperty('--column-width', Math.round(width) + 'px');
+      root.classList.add('canvas-mode');
+    } else {
+      root.style.removeProperty('--column-width');
+      root.classList.remove('canvas-mode');
+    }
+  }
+
   function handle(op) {
     if (!op || !op.op) return;
     switch (op.op) {
@@ -529,6 +540,7 @@
       case 'notice': addNotice(op.text || '', !!op.error, !!op.retry); break;
       case 'usage': setUsage(op.text); break;
       case 'streaming': setStreaming(!!op.on); break;
+      case 'columnWidth': setColumnWidth(op.width); break;
       case 'appearance': document.documentElement.dataset.appearance = op.value || 'auto'; break;
       default: break;
     }

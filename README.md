@@ -4,32 +4,59 @@
 
 # Notionalia
 
-**Marginalia for Notion, powered by OpenCode.**
+**A local-first replacement for Notion AI, powered by OpenCode.**
 
-A macOS floating panel that sits beside Notion, understands the page you are
-looking at, and delegates questions and edits to a local OpenCode agent. It is
-a personal replacement for Notion AI: page context stays local, and every write
-is routed through Notion's MCP tools behind an explicit lock.
+Notionalia brings your local OpenCode agent directly into Notion for macOS —
+working both as a **floating side panel** beside the page you are reading and
+as a **full-content Canvas** that takes over Notion's AI tab (`/chat`) while
+keeping Notion's tab bar and sidebar intact. Page context stays local, and
+every edit goes through Notion's MCP server behind an explicit Plan / Build
+gate with diff previews.
+
+### Full-Content Canvas
 
 <p align="center">
-  <img src="docs/panel.png" width="440" alt="The panel beside a Notion page: a selected sentence, a question, and a streamed answer with a rewrite and a list">
+  <img src="docs/canvas-hero.png" width="840" alt="Notionalia full-content Canvas takeover: branded empty hero, resizable session history sidebar, and centered two-layer composer">
+</p>
+
+<p align="center">
+  <img src="docs/canvas.png" width="840" alt="Notionalia full-content Canvas conversation: resizable history sidebar on the left and a centered reading column aligned with the composer">
+</p>
+
+### Floating Side Panel
+
+<p align="center">
+  <img src="docs/panel.png" width="420" alt="Notionalia side panel beside a Notion page: a selected sentence with quick actions, a question, a streamed answer, and the two-layer composer with Plan/Build and Auto model pills">
 </p>
 
 ## What it does
 
-- **Reads the page you are on** — selection, visible viewport, outline and the
-  whole page body — from Notion's local cache, read-only.
-- **Streams answers** in a Notion-flat panel with Markdown, syntax
-  highlighting, KaTeX and copyable code.
-- **Keeps conversation per page** and restores it when you come back, or after
-  a restart.
-- **Attaches other pages with `@`** so a question can span more than the current
-  page.
-- **Delegates writes** to the Notion MCP server through OpenCode. A lock in the
-  header is the gate: read-only denies Notion writes server-side; write mode
-  lets the agent edit through MCP.
+- **Two native modes — Side Panel & Full-Content Canvas** — work beside the
+  current page in a floating Notion-flat panel, or press **⌘⇧F** (or open
+  Notion's native AI `/chat` tab) to expand into a full-content Canvas over
+  Notion's main pane without covering its tab bar or sidebar. Switching pages,
+  tabs, or pressing `⌘K` / `Esc` automatically steps back to the side panel.
+- **Reads Notion locally, on demand** — selection, visible viewport, outline,
+  and page body from Notion's local cache (`notion.db`), opened strictly
+  read-only. Short pages inline on turn 1; longer pages send an outline +
+  compact viewport and fetch sections on demand to avoid redundant tokens.
+- **Unified Notion-style composer** — a two-layer card with a docked Context
+  Status Cap (`in context`, `will inject`, `may be compacted`, or `on-demand`
+  workspace mode), multi-line auto-growing input, `@` page mentions, `/` slash
+  commands, single-click **Plan / Build** pill, and searchable **Auto (model)**
+  picker with pinned models.
+- **Streams rich answers** with Markdown, syntax highlighting, KaTeX, copyable
+  code blocks, folded *Thinking*, and inline tool cards — aligned to a centered
+  reading column in Canvas mode.
+- **Keeps conversation history** per page or across your workspace, with a
+  resizable history sidebar (`220–420pt`) in Canvas mode and a grouped history
+  popover in Side Panel mode.
+- **Safe writes via Notion MCP** — **Plan** mode denies all Notion writes
+  server-side; **Build** mode lets the agent edit through Notion's MCP tools
+  with interactive diff/preview approval cards (`Apply` / `Allow session` /
+  `Reject`).
 - **Stays out of the way** — follows the Notion window, never activates it on
-  the hotkey, and collapses to a small capsule.
+  the hotkey, and collapses to a compact capsule.
 
 ## Requirements
 
@@ -151,74 +178,104 @@ with **Repair**, which rewrites the file and keeps the old one as
 ### Ask
 
 - Select text in Notion, then press **⌥Space** — the selection is captured
-  before the panel takes focus.
+  before the panel takes focus and surfaces quick actions (*Summarize*,
+  *Improve*, *Translate*, *Fix grammar*) directly inside the composer cap.
 - Or press **⌥Space** with no selection to ask about the visible page.
-- The first message on a page includes the full page body; later messages send
-  the outline and the visible viewport only. The chip shows whether the page is
-  **in context**, **may be compacted**, or **not in context**.
-- **Enter** sends; **Shift+Enter** inserts a newline; the composer wraps and
-  grows with the prompt, then scrolls past 132pt. IME composition is respected
-  before Enter sends. **⌘C / ⌘V / ⌘X / ⌘A** work in the composer and in the
-  transcript.
+- Short pages inline the full body on turn 1; longer pages send an `[outline]`
+  plus compact `[viewport]` and fetch sections on demand. The docked Context
+  Status Cap above the input shows whether the page is **in context**,
+  **will inject**, **may be compacted**, **not in context**, or workspace
+  **on-demand**; clicking it opens details with 1-click copy for `PAGE` /
+  `BLOCK` IDs, **Re-inject**, and **New session**.
+- **Enter** sends; **Shift+Enter** inserts a newline; the composer grows
+  smoothly with the prompt up to 152pt before scrolling. IME composition is
+  respected before Enter sends. **⌘C / ⌘V / ⌘X / ⌘A** work in the composer and
+  in the transcript. Type `/` at the start of an empty composer for slash
+  commands.
 
-### Move and resize
+### Full-Content Canvas & Notion AI Takeover
 
-Drag the header to move the panel. Drag either vertical edge to resize it
+- Press **⌘⇧F** (or click the expand button in the top right) to switch between
+  the floating **Side Panel** and **Full-Content Canvas** mode.
+- When **Take over Notion AI tab (`/chat`)** is enabled in Settings (on by
+  default), opening Notion's native AI tab automatically hands the content area
+  to Notionalia in workspace `on-demand` mode while leaving Notion's tab bar
+  and sidebar untouched.
+- Clicking another Notion tab/page in the sidebar, opening Notion's search
+  overlay (`⌘K` / `⌘P`), or pressing `Esc` automatically exits Canvas back to
+  the Side Panel so it never blocks reading.
+- In Canvas mode, the left **History Sidebar** can be dragged wider or narrower
+  (`220–420pt`, double-click the divider to reset to `280pt`) and toggled from
+  the top-left sidebar button; the centered reading column and two-layer
+  composer stay aligned at every width (scaling proportionally up to `780pt`).
+
+### Move and resize (Side Panel)
+
+Drag the header to move the side panel. Drag either vertical edge to resize it
 between 360 and 720pt, or the top/bottom edge to change the height; the
 opposite edge stays anchored. Width, height and offset are remembered per
-Notion window size, and a long page title truncates instead of setting a
-minimum width.
+Notion window size, and Pin / Collapse / Settings live under the top-right `⋯`
+menu.
 
 ### Attach other pages with `@`
 
-Type `@` at the start of a word. Notionalia opens a searchable page picker from
-the local Notion index. Picking a page:
+Type `@` at the start of a word (or click `+` in the composer). Notionalia
+opens a searchable picker over your real Notion pages and full-page databases
+(filtering out AI prompt fragments, templates, and archived items). Picking a
+page:
 
 - inserts an accented **@Page title** mention in the composer;
 - adds a removable chip with an estimated token count;
 - includes the page's Markdown in an `[attached]` prompt layer for that message
   only.
 
-### Control writes
+In Workspace mode, the Context Cap also offers a one-click `+ <Recent page>`
+pill to attach the last Notion page you visited.
 
-The lock at the top left is the gate:
+### Plan & Build modes (write control)
 
-- **Locked (read-only)** — the session's server-side permission rules deny all
-  Notion writes, while reads remain allowed. Other OpenCode clients cannot
-  approve a denied write.
-- **Unlocked (write mode)** — Notion writes are allowed and executed through the
-  agent.
+A single-click pill inside the composer replaces the old separate lock and
+agent controls, matching OpenCode's TUI conventions:
 
-Non-Notion tool requests (for example a shell command) still show an
-Allow / Always allow / Deny card. The tool bar above the composer shows what the
-agent is running, and a finished tool leaves an inline `tool · done · 0.9s` row.
+- **Plan** (warm amber pill) — read-only discussion. Server-side session
+  permission rules deny all Notion writes while reads remain allowed. Other
+  OpenCode clients cannot approve a denied write.
+- **Build** (blue pill) — read & write. Notion edits run through the MCP server
+  and present a diff/preview card (**Apply**, **Allow session**, **Reject**)
+  before writing.
 
-### Models and agents
+Non-Notion tool requests (for example a shell command) also show an
+Allow / Always allow / Deny card. The tool bar above the composer shows what
+the agent is running, and a finished tool leaves an inline `tool · done · 0.9s`
+row.
 
-- The model button opens a searchable list of every model OpenCode knows about
-  (hundreds). `default` follows OpenCode's last used model; picking a model
-  applies it to the next turn.
-- **plan** discusses; **build** can execute. Both are constrained by the write
-  lock.
+### Models
+
+The model pill next to the Send button opens a searchable picker covering every
+model OpenCode knows about, with a **Pinned** section (`model.pinnedModels`) at
+the top. **Auto** follows OpenCode's active default model and displays it in
+parentheses — e.g. `Auto (DeepSeek V4.1)`.
 
 ### History
 
-The clock button lists this panel's sessions, grouped under the Notion page
-they were started on. Each row is named by OpenCode's LLM summary of the
-conversation (the last user message stands in until the first reply arrives).
-Selecting one replays it (reasoning folded under *Thinking*, tools under
-*Tools*), restores the agent/model, and lets you continue. Rows can be removed
-from the panel list without deleting the server session.
+- In **Canvas** mode, sessions appear in the resizable left sidebar; in **Side
+  Panel** mode, click the clock icon for the grouped history popover.
+- Each row is named by OpenCode's LLM summary of the conversation (falling back
+  to the last user prompt until the summary arrives).
+- Clicking a session replays it (reasoning folded under *Thinking*, tools under
+  *Tools*) and restores its agent and model without reordering the list; a
+  session only moves to the top when you send a new prompt. Rows can be removed
+  from the local list without deleting the server session.
 
 ### Settings
 
 Status menu → **Settings…** (or on first launch):
 
 - hotkey (for example `alt+space`)
-- default agent
+- default mode: **Plan (read-only)** or **Build (read & write)**
 - session scope: **Page** (one conversation per page) or **Global** (one
   conversation across pages)
-- start in read-only mode
+- take over Notion's native AI tab (`/chat`) in full-content Canvas mode
 - launch at login (user LaunchAgent; takes effect at the next login)
 
 Config lives at
@@ -227,16 +284,19 @@ Config lives at
 | Key | Meaning |
 |---|---|
 | `hotkey` | Hotkey spec, e.g. `alt+space` |
-| `panel.width` / `minWidth` / `maxWidth` | Panel width and resize limits |
+| `panel.width` / `minWidth` / `maxWidth` | Side panel width and resize limits |
 | `panel.heightRatio` / `minHeight` | Height relative to Notion, height floor |
-| `panel.gap` | Gap between the panel and the Notion window |
+| `panel.gap` | Gap between the side panel and the Notion window |
 | `panel.pinned` | Start pinned (never auto-hide) |
-| `agent.default` | `plan` or `build` |
+| `panel.takeoverAIChat` | Auto-enter Canvas when Notion opens `/chat` or `/ai` (default `true`) |
+| `panel.historySidebarWidth` | Canvas history sidebar width (`220–420`, default `280`) |
+| `agent.default` | Default mode: `plan` (read-only) or `build` (read & write) |
 | `session.scope` | `page` or `global` |
-| `write.defaultMode` | `readonly` or `write` |
 | `context.maxDocChars` | Document truncation budget |
+| `context.inlineDocChars` | Max page size inlined on turn 1 before switching to outline + on-demand |
 | `mcpServer` | Name of the Notion MCP server in OpenCode (default `notion`) |
-| `model.id` / `model.providerID` | Optional explicit model |
+| `model.id` / `model.providerID` | Optional explicit model (`null` uses Auto) |
+| `model.pinnedModels` | Array of `"providerID/modelID"` keys pinned at the top of the model picker |
 
 If your Notion MCP server is named something else, set `mcpServer` to that name.
 The workspace guard, the session permission rules and the tool classifier all
@@ -273,8 +333,9 @@ Useful tools:
 - `scripts/package.sh` + `scripts/make-icon.swift` — local `.app` bundle.
 - `scripts/build.sh` — package and install to `/Applications`.
 - `scripts/install.sh` — download, verify and install/update from Releases.
-- `scripts/demo-shot.sh` — regenerate `docs/panel.png` from the real panel views
-  with demo copy (no Notion reads, so the image is reproducible and personal).
+- `scripts/demo-shot.sh` — regenerate `docs/panel.png`, `docs/canvas.png`, and
+  `docs/canvas-hero.png` from the real panel and Canvas views with canned demo
+  copy (no Notion reads, reproducible and personal-data-free).
 - `.build/debug/notionalia --doctor` — config, workspace guard, OpenCode, MCP,
   `notion.db`, Accessibility and Notion in one report.
 - `NOTIONALIA_CONFIG_DIR` / `NOTIONALIA_SERVICE_FILE` — point a test instance at a
@@ -301,7 +362,7 @@ Agent and milestone notes live in [AGENTS.md](AGENTS.md).
 | “Cannot reach opencode serve” | Start `opencode serve`; verify host/port/password in `service.json`. |
 | Model list is empty | The server could not resolve a location; restart OpenCode and reopen the picker. |
 | Notion MCP is not connected | Reconnect it in OpenCode (`opencode mcp auth notion`); page reading still works, writes will fail. |
-| Writes are blocked | The lock is read-only. Unlock it; the session permissions switch to allow. |
+| Writes are blocked | Switch the composer pill from **Plan** (read-only) to **Build**; session permissions update immediately. |
 | Free usage limit (429) | Pick another model in the model picker, then Retry. |
 | Packaged app has no permissions | Grant Accessibility to `dist/Notionalia.app` separately; TCC is per binary path. |
 
@@ -344,10 +405,10 @@ personal project, not affiliated with either.
 
 ## Status and design notes
 
-Milestones M1–M5 are complete; M6.5 (stability), M7 (`@` attachments), M9
-(local packaging, login launch, first-run settings) and the write-guard
-hardening are done. M8 (write diffs, page-scoped writes) remains; see
-[AGENTS.md](AGENTS.md) for what is deliberately out of scope.
+Milestones M1–M9 (including write diffs/previews, `@` attachments, smart
+context deduplication, full-content Canvas takeover, and the Notion-style UI
+redesign) are complete; see [AGENTS.md](AGENTS.md) for architecture notes and
+what is deliberately out of scope.
 
 The app icon combines the OpenCode square with a Notion-style **N** and is drawn
 as a vector source (`scripts/icon.svg`). `scripts/make-icon.swift` adds the

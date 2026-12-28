@@ -14,14 +14,21 @@ MainActor.assumeIsolated {
         exit(report!.ok ? 0 : 1)
     }
 
-    if let index = CommandLine.arguments.firstIndex(of: "--demo-shot") {
+    let demoFlag: (flag: String, mode: DemoShot.Mode, defaultPath: String)? = [
+        ("--demo-shot-canvas", DemoShot.Mode.canvasChat, "docs/canvas.png"),
+        ("--demo-shot-hero", DemoShot.Mode.canvasHero, "docs/canvas-hero.png"),
+        ("--demo-shot", DemoShot.Mode.panel, "docs/panel.png"),
+    ].first { CommandLine.arguments.contains($0.flag) }
+
+    if let demo = demoFlag,
+       let index = CommandLine.arguments.firstIndex(of: demo.flag) {
         // README screenshot with canned content: real views, no Notion reads.
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let arguments = CommandLine.arguments
-        let path = index + 1 < arguments.count ? arguments[index + 1] : "docs/panel.png"
+        let path = index + 1 < arguments.count ? arguments[index + 1] : demo.defaultPath
         var finished: Bool?
-        Task { finished = await DemoShot.render(to: URL(fileURLWithPath: path)) }
+        Task { finished = await DemoShot.render(to: URL(fileURLWithPath: path), mode: demo.mode) }
         while finished == nil {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }

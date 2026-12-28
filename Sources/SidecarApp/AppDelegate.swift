@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         _ = controller
+        controller.onOpenSettings = { [weak self] in self?.openSettings() }
         Self.installEditMenu()
         buildStatusItem()
         observeWorkspace()

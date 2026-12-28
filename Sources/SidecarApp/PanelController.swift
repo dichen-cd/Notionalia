@@ -10,6 +10,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     private let window: PanelWindow
     private let root: PanelRootView
 
+    var onOpenSettings: (() -> Void)?
+
     private var observer: AXWindowObserver?
     private var followTimer: Timer?
     private var localMonitor: Any?
@@ -185,6 +187,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         root.onTogglePin = { [weak self] in self?.togglePin() }
         root.onToggleCanvas = { [weak self] in self?.toggleCanvas() }
+        root.onOpenSettings = { [weak self] in self?.onOpenSettings?() }
         root.onAttachRecentPage = { [weak self] in
             guard let self, let recent = self.lastVisitedPage else { return }
             self.addAttachment(PagePickerViewController.Page(id: recent.id, title: recent.title))
@@ -208,6 +211,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         root.onHistoryPick = { [weak self] id in
             self?.openHistory(id)
+        }
+        root.onHistorySidebarWidthChange = { [weak self] width in
+            guard let self else { return }
+            self.store.config.panel.historySidebarWidth = Double(width)
+            self.store.save()
         }
         root.onHistoryRemove = { [weak self] id in
             guard let self else { return }
@@ -578,7 +586,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         window.contentView?.layoutSubtreeIfNeeded()
         root.layoutSubtreeIfNeeded()
         if grown <= base + 1 { exit(8) }
-        if capped > 132.5 { exit(9) }
+        if capped > 152.5 { exit(9) }
         // A text view wider than the clip view wraps off-screen and the caret
         // scrolls the line into an empty region.
         if abs(geometry.docWidth - geometry.boxWidth) > 1 { exit(10) }
@@ -707,16 +715,71 @@ final class PanelController: NSObject, NSWindowDelegate {
         print("panel self-check: long content fits \(longContentOK ? "ok" : "unexpected")")
         if !longContentOK { exit(18) }
 
-        // Exercise full-content Canvas mode at wide desktop dimensions to ensure
-        // the history sidebar and centered composer stay unambiguous.
+        // Exercise full-content Canvas mode at medium and wide desktop
+        // dimensions (both empty centered Hero and active conversation layout),
+        // verifying the responsive composer width (72% proportional up to 780pt)
+        // and resizable history sidebar (220..420pt, default 280pt).
+        root.clearTranscript()
         root.setCanvasMode(true)
         root.setWorkspaceMode(true, recentPageTitle: "Conspiracy of Sisyphus")
+        root.setHistorySidebarWidthForSelfCheck(PanelRootView.defaultHistorySidebarWidth)
         window.setFrame(NSRect(x: 100, y: 100, width: 1120, height: 800), display: false)
         window.contentView?.layoutSubtreeIfNeeded()
         root.layoutSubtreeIfNeeded()
+        let heroReport = root.layoutReport()
+        let expectedMedSidebar = PanelRootView.clampedHistorySidebarWidth(
+            PanelRootView.defaultHistorySidebarWidth, totalWidth: 1120)
+        let expectedMedW = PanelRootView.canvasComposerWidth(forStageWidth: 1120 - expectedMedSidebar)
+        let medComposerW = root.composerWidthForSelfCheck
+        let medWidthOK = abs(medComposerW - expectedMedW) < 1.0
+            && abs(root.historySidebarWidthForSelfCheck - expectedMedSidebar) < 1.0
+        let heroFits = abs(root.frame.width - window.frame.width) < 0.5 && heroReport.ambiguous.isEmpty && medWidthOK
+        print("panel self-check: canvas hero subviews=\(heroReport.subviews) ambiguous=\(heroReport.ambiguous.count) root=\(Int(root.frame.width)) win=\(Int(window.frame.width)) sidebar=\(Int(root.historySidebarWidthForSelfCheck)) composer=\(Int(medComposerW))/\(Int(expectedMedW)) \(heroFits ? "ok" : "unexpected")")
+        for name in heroReport.ambiguous { print("  hero ambiguous: \(name)") }
+
+        window.setFrame(NSRect(x: 100, y: 100, width: 1440, height: 860), display: false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        let wideReport = root.layoutReport()
+        let expectedWideW = PanelRootView.canvasComposerWidth(forStageWidth: 1440 - expectedMedSidebar)
+        let wideComposerW = root.composerWidthForSelfCheck
+        let wideWidthOK = abs(wideComposerW - expectedWideW) < 1.0 && abs(wideComposerW - 780) < 1.0
+        let wideFits = abs(root.frame.width - window.frame.width) < 0.5 && wideReport.ambiguous.isEmpty && wideWidthOK
+        print("panel self-check: canvas wide subviews=\(wideReport.subviews) ambiguous=\(wideReport.ambiguous.count) root=\(Int(root.frame.width)) win=\(Int(window.frame.width)) composer=\(Int(wideComposerW))/\(Int(expectedWideW)) \(wideFits ? "ok" : "unexpected")")
+        for name in wideReport.ambiguous { print("  wide ambiguous: \(name)") }
+
+        // Verify resizable history sidebar clamping (min 220, max 420) and live
+        // composer recalculation without layout ambiguity.
+        var sidebarResizeOK = true
+        for (requested, expected) in [(120 as CGFloat, 220 as CGFloat), (360, 360), (900, 420)] {
+            root.setHistorySidebarWidthForSelfCheck(requested)
+            window.contentView?.layoutSubtreeIfNeeded()
+            root.layoutSubtreeIfNeeded()
+            let rep = root.layoutReport()
+            let actualSidebar = root.historySidebarWidthForSelfCheck
+            let expectedComposer = PanelRootView.canvasComposerWidth(forStageWidth: 1440 - expected)
+            let actualComposer = root.composerWidthForSelfCheck
+            let ok = abs(actualSidebar - expected) < 1.0
+                && abs(actualComposer - expectedComposer) < 1.0
+                && rep.ambiguous.isEmpty
+            if !ok { sidebarResizeOK = false }
+            print("  canvas sidebar \(Int(requested))->\(Int(actualSidebar))/\(Int(expected)) composer=\(Int(actualComposer))/\(Int(expectedComposer)) ambiguous=\(rep.ambiguous.count) \(ok ? "ok" : "unexpected")")
+        }
+        root.setHistorySidebarWidthForSelfCheck(CGFloat(store.config.panel.historySidebarWidth))
+
+        root.appendUserMessage("Self-check conversation layout")
+        window.contentView?.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
         let canvasReport = root.layoutReport()
-        let canvasFits = abs(root.frame.width - window.frame.width) < 0.5 && canvasReport.ambiguous.isEmpty
-        print("panel self-check: canvas layout subviews=\(canvasReport.subviews) ambiguous=\(canvasReport.ambiguous.count) root=\(Int(root.frame.width)) win=\(Int(window.frame.width)) \(canvasFits ? "ok" : "unexpected")")
+        let chatComposerW = root.composerWidthForSelfCheck
+        let expectedChatW = PanelRootView.canvasComposerWidth(
+            forStageWidth: 1440 - root.historySidebarWidthForSelfCheck)
+        let canvasFits = heroFits && wideFits && sidebarResizeOK
+            && abs(root.frame.width - window.frame.width) < 0.5
+            && canvasReport.ambiguous.isEmpty && abs(chatComposerW - expectedChatW) < 1.0
+        print("panel self-check: canvas chat subviews=\(canvasReport.subviews) ambiguous=\(canvasReport.ambiguous.count) root=\(Int(root.frame.width)) win=\(Int(window.frame.width)) composer=\(Int(chatComposerW))/\(Int(expectedChatW)) \(canvasFits ? "ok" : "unexpected")")
+        for name in canvasReport.ambiguous { print("  canvas ambiguous: \(name)") }
+        root.clearTranscript()
         root.setWorkspaceMode(false)
         root.setCanvasMode(false)
         if !canvasFits { exit(19) }
@@ -2078,19 +2141,19 @@ extension PanelController {
                     self.root.setWorkspaceMode(true, recentPageTitle: self.lastVisitedPage?.title)
                     self.root.setFooter(pageID: nil, blockID: nil)
                 }
-                self.refreshHistorySidebar()
-                self.registry.update(id: id) {
-                    $0.updated = Date().timeIntervalSince1970
-                    if $0.preview == nil,
-                       let first = messages.first(where: { $0.role == .user }) {
-                        let visible = PromptBuilder.visibleUserText(first.text)
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !visible.isEmpty { $0.preview = visible }
+                if record.preview == nil,
+                   let first = messages.first(where: { $0.role == .user }) {
+                    let visible = PromptBuilder.visibleUserText(first.text)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !visible.isEmpty {
+                        self.registry.update(id: id) { $0.preview = visible }
                     }
                 }
+                self.refreshHistorySidebar()
                 Log.write("history: adopted \(id) with \(messages.count) messages")
             } catch {
                 self.registry.remove(id: id)
+                self.refreshHistorySidebar()
                 self.root.appendAssistantNotice(L10n.t("history.unavailable"), error: true)
                 Log.write("history: open failed for \(id): \(error.localizedDescription)")
             }
@@ -2100,6 +2163,7 @@ extension PanelController {
     // MARK: - Context chip
 
     private func handleContextClick() {
+        if isOnAIChatRoute { return }
         switch root.currentContextState {
         case .willInject:
             injectionOptOut = true

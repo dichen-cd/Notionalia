@@ -76,21 +76,38 @@ html, body {
   overscroll-behavior: contain;
 }
 
-/* Centered reading column when expanded into full-content Canvas mode. */
+/* Centered reading column when expanded into full-content Canvas mode.
+   Matches the native composer card width (--column-width, 520..780px) so
+   messages and the composer align pixel-for-pixel at every canvas width. */
 @media (min-width: 760px) {
   #transcript {
-    padding: 22px 32px 14px;
+    padding: 20px 16px 14px;
   }
-  #transcript > .msg,
-  #transcript > .notice,
-  #transcript > .tool-card,
-  #transcript > .reasoning,
-  #transcript > .empty {
-    max-width: 780px;
+  #messages,
+  #empty {
+    max-width: var(--column-width, 780px);
     margin-left: auto;
     margin-right: auto;
     width: 100%;
   }
+}
+
+:root.canvas-mode #transcript {
+  padding: 20px 16px 14px;
+}
+:root.canvas-mode #messages,
+:root.canvas-mode #empty {
+  width: 100%;
+  max-width: var(--column-width, 780px);
+  margin-left: auto;
+  margin-right: auto;
+}
+:root.canvas-mode #usage {
+  width: 100%;
+  max-width: var(--column-width, 780px);
+  margin-left: auto;
+  margin-right: auto;
+  padding: 0 0 6px;
 }
 
 #transcript::-webkit-scrollbar { width: 10px; }
@@ -149,18 +166,18 @@ html, body {
 
 /* ---------- messages ---------- */
 
-.msg { margin-bottom: 14px; }
+.msg { margin-bottom: 16px; }
 
 .msg.user {
   display: flex;
   justify-content: flex-end;
 }
 .msg.user .bubble {
-  max-width: 86%;
+  max-width: 84%;
   background: var(--bg-tertiary);
   color: var(--text);
-  padding: 7px 11px;
-  border-radius: 10px;
+  padding: 9px 14px;
+  border-radius: 14px;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: var(--fs-body);
@@ -168,7 +185,7 @@ html, body {
 
 .msg.assistant {
   display: flex;
-  gap: 10px;
+  gap: 12px;
   align-items: flex-start;
 }
 .msg.assistant .avatar {

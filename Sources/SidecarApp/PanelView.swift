@@ -20,6 +20,7 @@ final class HeaderView: NSView {
 /// and the parent grows the container with the text height.
 final class GrowingTextView: NSTextView {
     var onSend: (() -> Void)?
+    var onFocusChange: ((Bool) -> Void)?
 
     /// Insert `@Title ` at the caret, tinting the mention like Notion does.
     func insertMention(_ title: String) {
@@ -44,37 +45,50 @@ final class GrowingTextView: NSTextView {
         didChangeText()
     }
 
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocusChange?(true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onFocusChange?(false) }
+        return ok
+    }
+
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76 {
             if hasMarkedText() {
                 super.keyDown(with: event)
                 return
             }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags.contains(.shift) || flags.contains(.option) {
-                insertNewline(nil)
+            let modifiers = event.modifierFlags.intersection([.shift, .option, .command, .control])
+            if modifiers.isEmpty {
+                onSend?()
                 return
             }
-            onSend?()
-            return
+            if modifiers == [.shift] || modifiers == [.option] {
+                insertNewlineIgnoringFieldEditor(nil)
+                return
+            }
         }
         super.keyDown(with: event)
     }
 }
 
-/// A removable page reference in the composer.
-final class AttachmentChip: NSView {
+/// A removable page reference inside the composer card.
+final class AttachmentChip: ThemedView {
     let id: String
     var onRemove: ((String) -> Void)?
 
     init(id: String, title: String) {
         self.id = id
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = DesignTokens.surface.cgColor
-        layer?.cornerRadius = 6
-        layer?.borderWidth = 1
-        layer?.borderColor = DesignTokens.border.cgColor
+        fillColor = DesignTokens.pillBackground
+        strokeColor = DesignTokens.composerBorder
+        strokeWidth = 0.5
+        radius = 8
         translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(labelWithString: title)
@@ -96,9 +110,9 @@ final class AttachmentChip: NSView {
         [label, close].forEach(addSubview)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 26),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.widthAnchor.constraint(lessThanOrEqualToConstant: 170),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: 180),
             close.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 4),
             close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             close.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -115,30 +129,21 @@ final class AttachmentChip: NSView {
 /// Grab strip on a window edge. Dragging changes one dimension while the
 /// opposite edge stays anchored, like a normal window resize. All four edges
 /// get one: left/right change the width, top/bottom the height. The top strip
-/// is inset past the side strips so a corner always resizes the width, which is
-/// the one people reach for next to the Notion window.
+/// is inset past the side strips so a corner always resizes the width.
 final class ResizeHandleView: NSView {
-    enum Edge {
-        case left, right, top, bottom
-
-        var resizesWidth: Bool { self == .left || self == .right }
-    }
+    enum Edge { case left, right, top, bottom }
 
     let edge: Edge
     var minWidth: CGFloat = 360
     var maxWidth: CGFloat = 720
     var minHeight: CGFloat = 400
-    var maxHeight: CGFloat = .greatestFiniteMagnitude
+    var onResizeBegan: (() -> Void)?
     var onResize: ((CGFloat) -> Void)?
     var onResizeHeight: ((CGFloat) -> Void)?
-    /// Fired once on mouse-down and once on mouse-up, so follow placement can
-    /// stand aside for the whole gesture instead of guessing from the button
-    /// state (which can read 0 between events).
-    var onResizeBegan: (() -> Void)?
     var onResizeEnded: (() -> Void)?
 
-    private var startMouse: NSPoint = .zero
-    private var startFrame: NSRect = .zero
+    private var dragStartMouse: NSPoint = .zero
+    private var dragStartFrame: NSRect = .zero
 
     init(edge: Edge) {
         self.edge = edge
@@ -147,46 +152,49 @@ final class ResizeHandleView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: edge.resizesWidth ? .resizeLeftRight : .resizeUpDown)
+    private var resizeCursor: NSCursor {
+        switch edge {
+        case .left, .right: return .resizeLeftRight
+        case .top, .bottom: return .resizeUpDown
+        }
     }
 
-    /// Resizing should work on the first click even when the panel is not the
-    /// key window (Notion may still hold focus).
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: resizeCursor)
+    }
 
     override func mouseDown(with event: NSEvent) {
-        startMouse = NSEvent.mouseLocation
-        startFrame = window?.frame ?? .zero
+        guard let window else { return }
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartFrame = window.frame
         onResizeBegan?()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let window, startFrame.width > 0 else { return }
-        // Never taller than the screen the panel is on. The window itself does
-        // not refuse an off-screen height, but placement would clamp it on the
-        // next tick, which reads as the panel shrinking after the drop.
-        let screenMax = (window.screen?.visibleFrame.height ?? 2000) - 24
-        let frame = Self.resizedFrame(start: startFrame,
-                                      mouseDX: NSEvent.mouseLocation.x - startMouse.x,
-                                      mouseDY: NSEvent.mouseLocation.y - startMouse.y,
+        guard let window else { return }
+        let now = NSEvent.mouseLocation
+        let dx = now.x - dragStartMouse.x
+        let dy = now.y - dragStartMouse.y
+        let screenBounds = (window.screen ?? NSScreen.main)?.visibleFrame
+        let maxHeight = screenBounds.map { max(minHeight, $0.height - 24) } ?? 1200
+        let frame = Self.resizedFrame(start: dragStartFrame,
+                                      mouseDX: dx, mouseDY: dy,
                                       minWidth: minWidth, maxWidth: maxWidth,
-                                      minHeight: minHeight,
-                                      maxHeight: min(maxHeight, max(minHeight, screenMax)),
+                                      minHeight: minHeight, maxHeight: maxHeight,
                                       edge: edge,
-                                      screenBounds: window.screen?.visibleFrame)
-        if edge.resizesWidth { onResize?(frame.width) } else { onResizeHeight?(frame.height) }
+                                      screenBounds: screenBounds)
         window.setFrame(frame, display: true)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard let window else { return }
+        switch edge {
+        case .left, .right: onResize?(window.frame.width)
+        case .top, .bottom: onResizeHeight?(window.frame.height)
+        }
         onResizeEnded?()
     }
 
-    /// Pure geometry, also exercised by `--self-check`. AppKit y grows upward:
-    /// dragging the top edge up or the bottom edge down makes the panel taller.
-    /// The moving edge stops at `screenBounds` instead of running off-screen
-    /// and being snapped back by placement on release.
     static func resizedFrame(start: NSRect, mouseDX dx: CGFloat, mouseDY dy: CGFloat,
                              minWidth: CGFloat, maxWidth: CGFloat,
                              minHeight: CGFloat, maxHeight: CGFloat,
@@ -216,6 +224,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     var onTogglePin: (() -> Void)?
     var onToggleCanvas: (() -> Void)?
     var onAttachRecentPage: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     var onNewChat: (() -> Void)?
     var onCollapse: (() -> Void)?
     var onClose: (() -> Void)?
@@ -223,6 +232,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     var onHistory: (() -> Void)?
     var onHistoryPick: ((String) -> Void)?
     var onHistoryRemove: ((String) -> Void)?
+    var onHistorySidebarWidthChange: ((CGFloat) -> Void)?
     var onReinject: (() -> Void)?
     var onStartNewSession: (() -> Void)?
     var onContextClick: (() -> Void)?
@@ -236,25 +246,83 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     var onAgentChange: ((String) -> Void)?
     var onModelChange: ((ModelRef?) -> Void)?
     var onQuickAction: ((QuickAction) -> Void)?
+    var onMention: (() -> Void)?
+    var onSlashCommand: (() -> Void)?
+    var onAttachmentRemove: ((String) -> Void)?
 
-    // Header
-    private let agentMenu = FlatMenuButton(identifier: "sidecar.agent")
-    private let modelMenu = FlatMenuButton(identifier: "sidecar.model")
-    private var modelsByKey: [String: ModelInfo] = [:]
-    private var defaultModelTitle = ""
-    private(set) var selectedModel: ModelRef?
-    private let pinButton = NSButton()
-    private let historyButton = NSButton()
-    private let newButton = NSButton()
-    private let canvasButton = NSButton()
-    private let collapseButton = NSButton()
-    private let closeButton = NSButton()
+    // Header (minimal, uniform 28×28 HoverIconButtons; no divider line)
+    private var header: HeaderView!
+    private var sidebarToggleButton: HoverIconButton!
+    private var newButton: HoverIconButton!
+    private var historyButton: HoverIconButton!
+    private var pinnedIndicatorButton: HoverIconButton!
+    private var canvasButton: HoverIconButton!
+    private var moreButton: HoverIconButton!
+    private var closeButton: HoverIconButton!
+    private var isPinnedState = false
 
-    // Context
+    // Main containers
+    private let mainArea = NSView()
+    private let stageArea = NSView()
+
+    // Left History Sidebar (Canvas mode)
+    static let defaultHistorySidebarWidth: CGFloat = 280
+    static let minHistorySidebarWidth: CGFloat = 220
+    static let maxHistorySidebarWidth: CGFloat = 420
+    static let minCanvasStageWidth: CGFloat = 560
+
+    private(set) var isCanvasMode = false
+    private var historySidebarPreferredOpen = true
+    private var preferredHistorySidebarWidth: CGFloat = PanelRootView.defaultHistorySidebarWidth
+    private let canvasLeftBorder = ThemedView()
+    private let canvasTopBorder = ThemedView()
+    private let historySidebar = ThemedView()
+    private let historySidebarScroll = NSScrollView()
+    private let historySidebarStack = NSStackView()
+    private var historySidebarWidth: NSLayoutConstraint!
+    private var historySidebarInnerWidth: NSLayoutConstraint!
+    private let historyDividerHandle = SidebarDividerHandle()
+    private var historySidebarDragStartWidth: CGFloat = PanelRootView.defaultHistorySidebarWidth
+    private var sidebarRecords: [PanelSessionRecord] = []
+    private var lastSyncedColumnWidth: CGFloat? = -1
+
+    // Centered Hero (shown when Canvas mode has no messages yet)
+    private let heroHeader = NSStackView()
+    private let heroLogoView = NSImageView()
+    private let heroTitleLabel = NSTextField(labelWithString: "")
+    private let heroSubtitleLabel = NSTextField(wrappingLabelWithString: "")
+    private let heroSuggestions = NSStackView()
+    private var hasMessages = false
+
+    // Transcript
+    private let transcriptWeb = TranscriptWebView()
+    private var transcriptView: NSView!
+    private var streaming = false
+
+    // Unified Composer Dock (tool bar + permission card + two-layer Composer Shell)
+    private let composerDock = NSView()
+    private let composerShell = ThemedView()
+    private let inputCard = ThemedView()
+    private var narrowComposerConstraints: [NSLayoutConstraint] = []
+    private var wideComposerConstraints: [NSLayoutConstraint] = []
+    private var wideComposerWidthConstraint: NSLayoutConstraint!
+    private var composerBottomConstraint: NSLayoutConstraint!
+    private var composerCenterYConstraint: NSLayoutConstraint!
+    private var composerMaxHeight: CGFloat = 152
+    private var modelPillMaxWidth: NSLayoutConstraint!
+
+    // Top-docked Context Status Cap inside composerShell
+    private let contextCap = NSView()
     private let pageDot = NSView()
     private let pageIcon = NSImageView()
     private let pageLabel = NSTextField(labelWithString: "")
-    private let attachRecentButton = NSButton()
+    private let attachRecentButton = HoverPillButton(
+        title: "",
+        font: DesignTokens.captionFont(weight: .medium),
+        height: 22,
+        horizontalPadding: 8,
+        cornerRadius: 11
+    )
     private let contextChip = NSButton()
     private var isWorkspaceMode = false
     private let selectionRow = NSView()
@@ -262,61 +330,71 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private let clearSelectionButton = NSButton()
     private let selectionActionsStack = NSStackView()
     private var selectionActionButtons: [(action: QuickAction, button: NSButton)] = []
+    private var selectionHeight: NSLayoutConstraint!
 
-    // Transcript (local web view: markdown + highlight.js + KaTeX)
-    private let transcriptWeb = TranscriptWebView()
-    private var streaming = false
-
-    // Input
-    private let toolBar = NSView()
-    private let toolLabel = NSTextField(labelWithString: "")
-    private let toolSpinner = NSProgressIndicator()
-    private var toolHeight: NSLayoutConstraint!
+    // Composer internals: attachments, multi-line text, bottom controls
     private let attachmentBar = NSView()
     private let attachmentStack = NSStackView()
     private let attachmentTokens = NSTextField(labelWithString: "")
     private var attachmentHeight: NSLayoutConstraint!
+    private let inputTextView = GrowingTextView()
+    private let inputScroll = NSScrollView()
+    private let inputPlaceholder = NSTextField(labelWithString: L10n.t("input.placeholder"))
+    private var inputTextHeight: NSLayoutConstraint!
+    private var attachButton: HoverIconButton!
+    private var modePill: HoverPillButton!
+    private var modelPill: HoverPillButton!
+    private var sendButton: SendCircleButton!
+    private var currentAgent = "plan"
+
+    // Models
+    private var modelsByKey: [String: ModelInfo] = [:]
+    private var allModelEntries: [ModelPickerViewController.Entry] = []
+    private let pinnedModelKeys: [String]
+    private var defaultModelHintName: String?
+    private(set) var selectedModel: ModelRef?
+    private var modelPickerPopover: NSPopover?
     private var pagePicker: NSPopover?
     private var quickActionPicker: NSPopover?
+    private var contextPopover: NSPopover?
+    private var historyPopover: NSPopover?
+    private var historyRecords: [PanelSessionRecord] = []
     private var previousInputText = ""
-    var onMention: (() -> Void)?
-    var onSlashCommand: (() -> Void)?
-    var onAttachmentRemove: ((String) -> Void)?
 
-    private let permissionBar = NSView()
+    // Tool & Permission bars (stacked cleanly above composerShell)
+    private let toolBar = ThemedView()
+    private let toolLabel = NSTextField(labelWithString: "")
+    private let toolSpinner = NSProgressIndicator()
+    private var toolHeight: NSLayoutConstraint!
+
+    private let permissionBar = ThemedView()
     private let permissionTitle = NSTextField(labelWithString: "")
     private let permissionTool = NSTextField(labelWithString: "")
     private let permissionPreviewLabel = NSTextField(wrappingLabelWithString: "")
-    private let permissionPreviewBox = NSView()
+    private let permissionPreviewBox = ThemedView()
     private let permissionAllowButton = NSButton()
     private let permissionAlwaysButton = NSButton()
     private let permissionDenyButton = NSButton()
     private var permissionIsNotionWrite = false
     private var permissionHeight: NSLayoutConstraint!
-    private let inputTextView = GrowingTextView()
-    private let inputScroll = NSScrollView()
-    private let inputPlaceholder = NSTextField(labelWithString: L10n.t("input.placeholder"))
-    private var inputTextHeight: NSLayoutConstraint!
-    private let sendButton = NSButton()
 
-    // Footer
-    private let footerButton = NSButton()
+    // Stored page/block IDs (surfaced in Context Popover with 1-click copy)
     private var footerPageID: String?
     private var footerBlockID: String?
 
-    // Trust banner
-    private let trustBar = NSView()
+    // Banners (only visible when needed)
+    private let trustBar = ThemedView()
     private let trustLabel = NSTextField(labelWithString: "")
     private let trustButton = NSButton()
+    private var trustHeight: NSLayoutConstraint!
 
-    // Workspace guard banner (shown when the guard file drifted)
-    private let guardBar = NSView()
+    private let guardBar = ThemedView()
     private let guardLabel = NSTextField(labelWithString: "")
     private let guardButton = NSButton()
     private var guardHeight: NSLayoutConstraint!
     private let mcpServer: String
 
-    // Capsule
+    // Capsule (collapsed state)
     private let capsuleButton = NSButton()
     private var pageTitleText: String?
     private enum CapsuleActivity { case idle, thinking, streaming }
@@ -326,49 +404,30 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                                  ResizeHandleView(edge: .right),
                                  ResizeHandleView(edge: .top),
                                  ResizeHandleView(edge: .bottom)]
-    private var contextHeight: NSLayoutConstraint!
-    private var selectionHeight: NSLayoutConstraint!
-    private var trustHeight: NSLayoutConstraint!
-    private var expandedViews: [NSView] = []
 
-    private var header: NSView!
-    private var headerLine: NSView!
-    private var contextBar: NSView!
-    private var transcriptView: NSView!
-    private var transcriptSeparator: NSView!
-    private var inputBar: NSView!
-    private var narrowInputConstraints: [NSLayoutConstraint] = []
-    private var wideInputConstraints: [NSLayoutConstraint] = []
-
-    // Canvas mode chrome: subtle flush borders + collapsible left history sidebar.
-    private(set) var isCanvasMode = false
-    private var historySidebarPreferredOpen = true
-    private let canvasLeftBorder = NSView()
-    private let canvasTopBorder = NSView()
-    private let historySidebar = NSView()
-    private let historySidebarStack = NSStackView()
-    private var historySidebarWidth: NSLayoutConstraint!
-    private var sidebarRecords: [PanelSessionRecord] = []
+    enum ContextState: String {
+        case willInject, suppressed, inContext, notInContext, compacted
+    }
+    private(set) var currentContextState: ContextState = .notInContext
 
     init(config: SidecarConfig) {
         mcpServer = config.mcpServer
+        pinnedModelKeys = config.model.pinnedModels
+        preferredHistorySidebarWidth = Self.clampedHistorySidebarWidth(
+            CGFloat(config.panel.historySidebarWidth), totalWidth: 1440)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = DesignTokens.cornerRadius
         layer?.masksToBounds = true
-        layer?.backgroundColor = DesignTokens.background.cgColor
+        refreshRootBackground()
 
         buildHeader()
         buildHistorySidebar()
-        buildContextBar()
-        buildTranscript()
-        buildInput()
-        buildAttachmentBar()
-        buildToolBar()
-        buildPermissionBar()
-        buildFooter()
         buildTrustBar()
         buildGuardBar()
+        buildTranscript()
+        buildHero()
+        buildComposerDock()
         buildCapsule()
         buildCanvasBorders()
         buildResizeHandles()
@@ -381,94 +440,92 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         setSelection(nil)
         showTrustBanner(false)
         setCollapsed(false)
+        updateModelPillTitle()
+        updateHeroLayout()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not used")
     }
 
-    // MARK: - Construction helpers
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshRootBackground()
+        updateComposerCardShadow()
+        updateAgentAppearance(currentAgent)
+        if isWorkspaceMode {
+            composerShell.fillColor = DesignTokens.capActiveBackground
+        } else {
+            refreshContextCapTint(for: currentContextState)
+        }
+    }
 
-    private func configureIconButton(_ button: NSButton, symbol: String,
-                                     tooltip: String, identifier: String,
-                                     action: Selector) {
-        button.bezelStyle = .inline
-        button.isBordered = false
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-        button.imagePosition = .imageOnly
-        button.contentTintColor = .secondaryLabelColor
-        button.toolTip = tooltip
-        button.target = self
-        button.action = action
-        button.setAccessibilityIdentifier(identifier)
-        button.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 22),
-            button.heightAnchor.constraint(equalToConstant: 22),
-        ])
+    private func refreshRootBackground() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = DesignTokens.background.cgColor
+        }
     }
 
     // MARK: - Header
 
     private func buildHeader() {
-        configureIconButton(pinButton, symbol: "pin",
-                            tooltip: L10n.t("header.pin.off"),
-                            identifier: "sidecar.pin", action: #selector(pinTapped))
-        configureIconButton(historyButton, symbol: "clock.arrow.circlepath",
-                            tooltip: L10n.t("header.history.tooltip"),
-                            identifier: "sidecar.history", action: #selector(historyTapped))
-        configureIconButton(canvasButton, symbol: "arrow.up.left.and.arrow.down.right",
-                            tooltip: L10n.t("header.canvas.enter"),
-                            identifier: "sidecar.canvas", action: #selector(canvasTapped))
-        configureIconButton(collapseButton, symbol: "minus",
-                            tooltip: L10n.t("header.collapse.tooltip"),
-                            identifier: "sidecar.collapse", action: #selector(collapseTapped))
-        configureIconButton(closeButton, symbol: "xmark",
-                            tooltip: L10n.t("header.close.tooltip"),
-                            identifier: "sidecar.close", action: #selector(closeTapped))
+        sidebarToggleButton = HoverIconButton(
+            symbol: "sidebar.left",
+            tooltip: L10n.t("header.sidebar.tooltip"),
+            identifier: "sidecar.sidebar_toggle",
+            target: self, action: #selector(historyTapped))
+        sidebarToggleButton.isHidden = true
 
-        agentMenu.setItems(["plan", "build"])
-        agentMenu.customToolTip = L10n.t("header.agent.plan_tooltip")
-        agentMenu.translatesAutoresizingMaskIntoConstraints = false
-        agentMenu.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
-        agentMenu.onSelect = { [weak self] _ in
-            guard let self else { return }
-            let agent = self.selectedAgent
-            self.updateAgentAppearance(agent)
-            self.onAgentChange?(agent)
-        }
+        newButton = HoverIconButton(
+            symbol: "square.and.pencil",
+            tooltip: L10n.t("header.new.tooltip"),
+            identifier: "sidecar.new",
+            target: self, action: #selector(newTapped))
 
-        modelMenu.setItems([L10n.t("model.default")])
-        modelMenu.toolTip = L10n.t("header.model.tooltip")
-        modelMenu.usesSearchPicker = true
-        modelMenu.onPickKey = { [weak self] key in
-            guard let self else { return }
-            let chosen = key.isEmpty ? nil : self.modelsByKey[key]?.ref
-            self.selectedModel = chosen
-            self.onModelChange?(chosen)
-        }
-        modelMenu.translatesAutoresizingMaskIntoConstraints = false
+        historyButton = HoverIconButton(
+            symbol: "clock.arrow.circlepath",
+            tooltip: L10n.t("header.history.tooltip"),
+            identifier: "sidecar.history",
+            target: self, action: #selector(historyTapped))
 
-        newButton.title = L10n.t("header.new")
-        newButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-        newButton.imagePosition = .imageLeading
-        newButton.bezelStyle = .inline
-        newButton.isBordered = false
-        newButton.font = DesignTokens.uiFont()
-        newButton.contentTintColor = .secondaryLabelColor
-        newButton.toolTip = L10n.t("header.new.tooltip")
-        newButton.target = self
-        newButton.action = #selector(newTapped)
-        newButton.setAccessibilityIdentifier("sidecar.new")
-        newButton.translatesAutoresizingMaskIntoConstraints = false
+        pinnedIndicatorButton = HoverIconButton(
+            symbol: "pin.fill",
+            pointSize: 12.5,
+            tooltip: L10n.t("header.pin.on"),
+            identifier: "sidecar.pin",
+            target: self, action: #selector(pinTapped))
+        pinnedIndicatorButton.activeTint = DesignTokens.accent
+        pinnedIndicatorButton.isActiveState = true
+        pinnedIndicatorButton.isHidden = true
+
+        canvasButton = HoverIconButton(
+            symbol: "arrow.up.left.and.arrow.down.right",
+            tooltip: L10n.t("header.canvas.enter"),
+            identifier: "sidecar.canvas",
+            target: self, action: #selector(canvasTapped))
+
+        moreButton = HoverIconButton(
+            symbol: "ellipsis",
+            tooltip: L10n.t("header.more.tooltip"),
+            identifier: "sidecar.more",
+            target: self, action: #selector(moreTapped))
+
+        closeButton = HoverIconButton(
+            symbol: "xmark",
+            pointSize: 12.5,
+            tooltip: L10n.t("header.close.tooltip"),
+            identifier: "sidecar.close",
+            target: self, action: #selector(closeTapped))
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
-        let stack = NSStackView(views: [agentMenu, modelMenu, spacer,
-                                        pinButton, historyButton, newButton,
-                                        canvasButton, collapseButton, closeButton])
+        let stack = NSStackView(views: [
+            sidebarToggleButton, newButton, historyButton,
+            spacer,
+            pinnedIndicatorButton, canvasButton, moreButton, closeButton,
+        ])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 4
@@ -480,27 +537,301 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         headerView.setAccessibilityIdentifier("sidecar.header")
         headerView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -10),
             stack.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            headerView.heightAnchor.constraint(equalToConstant: 44),
+            headerView.heightAnchor.constraint(equalToConstant: 40),
         ])
         addSubview(headerView)
-
-        let line = NSView()
-        line.wantsLayer = true
-        line.layer?.backgroundColor = DesignTokens.border.cgColor
-        line.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(line)
-
-        expandedViews.append(contentsOf: [headerView, line])
         header = headerView
-        headerLine = line
     }
 
-    // MARK: - Context bar
+    // MARK: - History Sidebar (Canvas)
 
-    private func buildContextBar() {
+    private func buildHistorySidebar() {
+        historySidebar.fillColor = DesignTokens.surface
+        historySidebar.layer?.masksToBounds = true
+        historySidebar.translatesAutoresizingMaskIntoConstraints = false
+        historySidebar.isHidden = true
+
+        // Inner container tracks the open sidebar width (220..420pt) and is
+        // clipped by historySidebar when collapsed to 0, avoiding constraint
+        // conflicts while staying fully resizable when open.
+        let inner = NSView()
+        inner.translatesAutoresizingMaskIntoConstraints = false
+
+        let newChatPill = HoverPillButton(
+            title: L10n.t("header.new"),
+            symbol: "square.and.pencil",
+            font: DesignTokens.uiFont(weight: .medium),
+            height: 34,
+            horizontalPadding: 10,
+            cornerRadius: 8)
+        newChatPill.idleFill = .clear
+        newChatPill.hoverFill = DesignTokens.hoverBackground
+        newChatPill.tintColor = DesignTokens.textPrimary
+        newChatPill.onClick = { [weak self] in self?.onNewChat?() }
+
+        let heading = NSTextField(labelWithString: L10n.t("history.title"))
+        heading.font = DesignTokens.captionFont(weight: .medium)
+        heading.textColor = DesignTokens.textTertiary
+        heading.translatesAutoresizingMaskIntoConstraints = false
+
+        historySidebarStack.orientation = .vertical
+        historySidebarStack.alignment = .leading
+        historySidebarStack.spacing = 2
+        historySidebarStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(historySidebarStack)
+
+        let scroll = historySidebarScroll
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.documentView = doc
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        [newChatPill, heading, scroll].forEach(inner.addSubview)
+        historySidebar.addSubview(inner)
+        addSubview(historySidebar)
+
+        historySidebarWidth = historySidebar.widthAnchor.constraint(equalToConstant: 0)
+        historySidebarInnerWidth = inner.widthAnchor.constraint(equalToConstant: preferredHistorySidebarWidth)
+        NSLayoutConstraint.activate([
+            historySidebarWidth,
+            inner.leadingAnchor.constraint(equalTo: historySidebar.leadingAnchor),
+            inner.topAnchor.constraint(equalTo: historySidebar.topAnchor),
+            inner.bottomAnchor.constraint(equalTo: historySidebar.bottomAnchor),
+            historySidebarInnerWidth,
+
+            newChatPill.leadingAnchor.constraint(equalTo: inner.leadingAnchor, constant: 10),
+            newChatPill.trailingAnchor.constraint(equalTo: inner.trailingAnchor, constant: -10),
+            newChatPill.topAnchor.constraint(equalTo: inner.topAnchor, constant: 6),
+
+            heading.leadingAnchor.constraint(equalTo: inner.leadingAnchor, constant: 16),
+            heading.trailingAnchor.constraint(equalTo: inner.trailingAnchor, constant: -12),
+            heading.topAnchor.constraint(equalTo: newChatPill.bottomAnchor, constant: 12),
+
+            scroll.leadingAnchor.constraint(equalTo: inner.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: inner.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 6),
+            scroll.bottomAnchor.constraint(equalTo: inner.bottomAnchor, constant: -10),
+
+            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            historySidebarStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 10),
+            historySidebarStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -10),
+            historySidebarStack.topAnchor.constraint(equalTo: doc.topAnchor),
+            historySidebarStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+        ])
+
+        historyDividerHandle.isHidden = true
+        historyDividerHandle.onDragBegan = { [weak self] in
+            guard let self else { return }
+            self.historySidebarDragStartWidth = self.historySidebarWidth.constant
+        }
+        historyDividerHandle.onDragDelta = { [weak self] dx in
+            guard let self else { return }
+            let total = self.bounds.width > 0 ? self.bounds.width : 1440
+            self.preferredHistorySidebarWidth = Self.clampedHistorySidebarWidth(
+                self.historySidebarDragStartWidth + dx, totalWidth: total)
+            self.updateHistorySidebarWidthForBounds()
+            self.updateWideComposerWidthForBounds()
+            self.needsLayout = true
+        }
+        historyDividerHandle.onDragEnded = { [weak self] in
+            guard let self else { return }
+            self.onHistorySidebarWidthChange?(self.preferredHistorySidebarWidth)
+        }
+        historyDividerHandle.onDoubleClick = { [weak self] in
+            guard let self else { return }
+            self.preferredHistorySidebarWidth = Self.defaultHistorySidebarWidth
+            self.updateHistorySidebarWidthForBounds()
+            self.updateWideComposerWidthForBounds()
+            self.onHistorySidebarWidthChange?(self.preferredHistorySidebarWidth)
+            self.needsLayout = true
+        }
+    }
+
+    // MARK: - Transcript
+
+    private func buildTranscript() {
+        transcriptWeb.translatesAutoresizingMaskIntoConstraints = false
+        transcriptWeb.configure(emptyTitle: L10n.t("empty.title"),
+                                emptySubtitle: L10n.t("empty.subtitle"),
+                                copy: L10n.t("transcript.copy"),
+                                copied: L10n.t("transcript.copied"),
+                                thinking: L10n.t("transcript.thinking"))
+        transcriptWeb.onOpenURL = { url in NSWorkspace.shared.open(url) }
+        transcriptWeb.onCopy = { text in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        transcriptWeb.onRetry = { [weak self] in self?.onRetry?() }
+
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(transcriptWeb)
+        NSLayoutConstraint.activate([
+            transcriptWeb.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            transcriptWeb.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            transcriptWeb.topAnchor.constraint(equalTo: container.topAnchor),
+            transcriptWeb.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        stageArea.addSubview(container)
+        transcriptView = container
+    }
+
+    // MARK: - Canvas Centered Hero
+
+    private func buildHero() {
+        if let logoURL = TranscriptWebView.webDirectory()?.appendingPathComponent("notionalia.svg"),
+           let image = NSImage(contentsOf: logoURL) {
+            heroLogoView.image = image
+        } else {
+            heroLogoView.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+        }
+        heroLogoView.imageScaling = .scaleProportionallyUpOrDown
+        heroLogoView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            heroLogoView.widthAnchor.constraint(equalToConstant: 64),
+            heroLogoView.heightAnchor.constraint(equalToConstant: 64),
+        ])
+
+        heroTitleLabel.font = .systemFont(ofSize: 24, weight: .semibold)
+        heroTitleLabel.textColor = DesignTokens.textPrimary
+        heroTitleLabel.alignment = .center
+        heroTitleLabel.lineBreakMode = .byTruncatingTail
+        heroTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        heroSubtitleLabel.font = DesignTokens.uiFont()
+        heroSubtitleLabel.textColor = DesignTokens.textTertiary
+        heroSubtitleLabel.alignment = .center
+        heroSubtitleLabel.maximumNumberOfLines = 2
+        heroSubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        heroHeader.orientation = .vertical
+        heroHeader.alignment = .centerX
+        heroHeader.spacing = 10
+        heroHeader.translatesAutoresizingMaskIntoConstraints = false
+        [heroLogoView, heroTitleLabel, heroSubtitleLabel].forEach(heroHeader.addArrangedSubview)
+        heroHeader.setCustomSpacing(18, after: heroLogoView)
+        heroHeader.isHidden = true
+        stageArea.addSubview(heroHeader)
+
+        // Calm ghost quick-start pills below the centered Composer card.
+        let quickSuggestions: [(symbol: String, titleKey: String, action: () -> Void)] = [
+            ("magnifyingglass", "hero.suggest.search", { [weak self] in
+                self?.prefillPrompt(L10n.t("hero.suggest.search.prompt"))
+            }),
+            ("doc.text.magnifyingglass", "hero.suggest.recent", { [weak self] in
+                self?.prefillPrompt(L10n.t("hero.suggest.recent.prompt"))
+            }),
+            ("plus.circle", "hero.suggest.attach", { [weak self] in
+                self?.onMention?()
+            }),
+        ]
+        heroSuggestions.orientation = .horizontal
+        heroSuggestions.alignment = .centerY
+        heroSuggestions.spacing = 8
+        heroSuggestions.translatesAutoresizingMaskIntoConstraints = false
+        for item in quickSuggestions {
+            let pill = HoverPillButton(
+                title: L10n.t(item.titleKey),
+                symbol: item.symbol,
+                font: DesignTokens.uiFont(),
+                height: 32,
+                horizontalPadding: 12,
+                cornerRadius: 8)
+            pill.idleFill = .clear
+            pill.hoverFill = DesignTokens.hoverBackground
+            pill.tintColor = DesignTokens.textSecondary
+            pill.hoverTintColor = DesignTokens.textPrimary
+            pill.onClick = item.action
+            heroSuggestions.addArrangedSubview(pill)
+        }
+        heroSuggestions.isHidden = true
+        stageArea.addSubview(heroSuggestions)
+    }
+
+    private func prefillPrompt(_ text: String) {
+        inputTextView.string = text
+        previousInputText = text
+        updateInputAppearance()
+        window?.makeFirstResponder(inputTextView)
+        let end = (text as NSString).length
+        inputTextView.setSelectedRange(NSRange(location: end, length: 0))
+    }
+
+    // MARK: - Unified Two-Layer Composer Dock
+
+    private func buildComposerDock() {
+        composerDock.translatesAutoresizingMaskIntoConstraints = false
+        stageArea.addSubview(composerDock)
+
+        buildToolBar()
+        buildPermissionBar()
+
+        // Outer shell carries the docked Context Status Cap tint on top and
+        // wraps the elevated inputCard beneath it (matching Notion AI's card).
+        composerShell.fillColor = DesignTokens.capNeutralBackground
+        composerShell.strokeColor = DesignTokens.composerBorder
+        composerShell.strokeWidth = 0.75
+        composerShell.radius = DesignTokens.composerRadius
+        composerShell.translatesAutoresizingMaskIntoConstraints = false
+        updateComposerCardShadow()
+        composerDock.addSubview(composerShell)
+
+        buildContextCap()
+        buildInputCard()
+
+        NSLayoutConstraint.activate([
+            toolBar.leadingAnchor.constraint(equalTo: composerDock.leadingAnchor),
+            toolBar.trailingAnchor.constraint(equalTo: composerDock.trailingAnchor),
+            toolBar.topAnchor.constraint(equalTo: composerDock.topAnchor),
+
+            permissionBar.leadingAnchor.constraint(equalTo: composerDock.leadingAnchor),
+            permissionBar.trailingAnchor.constraint(equalTo: composerDock.trailingAnchor),
+            permissionBar.topAnchor.constraint(equalTo: toolBar.bottomAnchor),
+
+            composerShell.leadingAnchor.constraint(equalTo: composerDock.leadingAnchor),
+            composerShell.trailingAnchor.constraint(equalTo: composerDock.trailingAnchor),
+            composerShell.topAnchor.constraint(equalTo: permissionBar.bottomAnchor),
+            composerShell.bottomAnchor.constraint(equalTo: composerDock.bottomAnchor),
+
+            contextCap.leadingAnchor.constraint(equalTo: composerShell.leadingAnchor),
+            contextCap.trailingAnchor.constraint(equalTo: composerShell.trailingAnchor),
+            contextCap.topAnchor.constraint(equalTo: composerShell.topAnchor),
+
+            selectionRow.leadingAnchor.constraint(equalTo: composerShell.leadingAnchor),
+            selectionRow.trailingAnchor.constraint(equalTo: composerShell.trailingAnchor),
+            selectionRow.topAnchor.constraint(equalTo: contextCap.bottomAnchor),
+
+            inputCard.leadingAnchor.constraint(equalTo: composerShell.leadingAnchor),
+            inputCard.trailingAnchor.constraint(equalTo: composerShell.trailingAnchor),
+            inputCard.topAnchor.constraint(equalTo: selectionRow.bottomAnchor),
+            inputCard.bottomAnchor.constraint(equalTo: composerShell.bottomAnchor),
+        ])
+    }
+
+    private func updateComposerCardShadow() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = DesignTokens.isDark(self.effectiveAppearance)
+            let shadow = NSShadow()
+            shadow.shadowOffset = NSSize(width: 0, height: -3)
+            shadow.shadowBlurRadius = dark ? 18 : 14
+            shadow.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.30 : 0.07)
+            self.composerShell.shadow = shadow
+        }
+    }
+
+    private func buildContextCap() {
+        contextCap.translatesAutoresizingMaskIntoConstraints = false
+
         pageDot.wantsLayer = true
         pageDot.layer?.cornerRadius = 4
         pageDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
@@ -511,36 +842,25 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         ])
 
         pageIcon.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
-        pageIcon.contentTintColor = .tertiaryLabelColor
+        pageIcon.contentTintColor = DesignTokens.textTertiary
         pageIcon.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            pageIcon.widthAnchor.constraint(equalToConstant: 12),
-            pageIcon.heightAnchor.constraint(equalToConstant: 12),
+            pageIcon.widthAnchor.constraint(equalToConstant: 13),
+            pageIcon.heightAnchor.constraint(equalToConstant: 13),
         ])
 
         pageLabel.stringValue = L10n.t("context.no_page")
-        pageLabel.font = DesignTokens.uiFont()
-        pageLabel.textColor = .tertiaryLabelColor
+        pageLabel.font = DesignTokens.secondaryFont(weight: .medium)
+        pageLabel.textColor = DesignTokens.textSecondary
         pageLabel.lineBreakMode = .byTruncatingTail
         pageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         pageLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        attachRecentButton.bezelStyle = .inline
-        attachRecentButton.isBordered = false
-        attachRecentButton.font = DesignTokens.captionFont(weight: .medium)
-        attachRecentButton.contentTintColor = DesignTokens.accent
-        attachRecentButton.wantsLayer = true
-        attachRecentButton.layer?.backgroundColor = DesignTokens.surface.cgColor
-        attachRecentButton.layer?.cornerRadius = 5
-        attachRecentButton.layer?.borderWidth = 0.5
-        attachRecentButton.layer?.borderColor = DesignTokens.border.cgColor
-        attachRecentButton.lineBreakMode = .byTruncatingTail
-        attachRecentButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        attachRecentButton.target = self
-        attachRecentButton.action = #selector(attachRecentTapped)
+        attachRecentButton.idleFill = DesignTokens.hoverBackground
+        attachRecentButton.hoverFill = DesignTokens.pillHoverBackground
+        attachRecentButton.tintColor = DesignTokens.accent
         attachRecentButton.isHidden = true
-        attachRecentButton.translatesAutoresizingMaskIntoConstraints = false
-        attachRecentButton.heightAnchor.constraint(equalToConstant: 23).isActive = true
+        attachRecentButton.onClick = { [weak self] in self?.onAttachRecentPage?() }
         attachRecentButton.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
 
         let titleGroup = NSStackView(views: [pageLabel, attachRecentButton])
@@ -559,35 +879,29 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         contextChip.setAccessibilityIdentifier("sidecar.context")
         setChipTitle(L10n.t("context.not_in_context"), color: DesignTokens.textTertiary)
 
-        let bar = NSView()
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        [pageDot, pageIcon, titleGroup, contextChip].forEach(bar.addSubview)
+        [pageDot, pageIcon, titleGroup, contextChip].forEach(contextCap.addSubview)
         NSLayoutConstraint.activate([
-            bar.heightAnchor.constraint(equalToConstant: 34),
-            pageDot.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
-            pageDot.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            contextCap.heightAnchor.constraint(equalToConstant: 34),
+            pageDot.leadingAnchor.constraint(equalTo: contextCap.leadingAnchor, constant: 14),
+            pageDot.centerYAnchor.constraint(equalTo: contextCap.centerYAnchor),
             pageIcon.leadingAnchor.constraint(equalTo: pageDot.trailingAnchor, constant: 6),
-            pageIcon.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            titleGroup.leadingAnchor.constraint(equalTo: pageIcon.trailingAnchor, constant: 5),
-            titleGroup.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            contextChip.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -12),
-            contextChip.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            pageIcon.centerYAnchor.constraint(equalTo: contextCap.centerYAnchor),
+            titleGroup.leadingAnchor.constraint(equalTo: pageIcon.trailingAnchor, constant: 6),
+            titleGroup.centerYAnchor.constraint(equalTo: contextCap.centerYAnchor),
+            contextChip.trailingAnchor.constraint(equalTo: contextCap.trailingAnchor, constant: -14),
+            contextChip.centerYAnchor.constraint(equalTo: contextCap.centerYAnchor),
             titleGroup.trailingAnchor.constraint(lessThanOrEqualTo: contextChip.leadingAnchor, constant: -8),
         ])
-        addSubview(bar)
-        expandedViews.append(bar)
-        contextBar = bar
-        contextHeight = bar.heightAnchor.constraint(equalToConstant: 34)
-        contextHeight.isActive = true
+        composerShell.addSubview(contextCap)
 
-        // Selection row
+        // Selection row (expands inside the top cap when text is selected in Notion)
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: nil)
-        icon.contentTintColor = .tertiaryLabelColor
+        icon.contentTintColor = DesignTokens.textTertiary
         icon.translatesAutoresizingMaskIntoConstraints = false
 
-        selectionLabel.font = DesignTokens.uiFont()
-        selectionLabel.textColor = .secondaryLabelColor
+        selectionLabel.font = DesignTokens.secondaryFont()
+        selectionLabel.textColor = DesignTokens.textSecondary
         selectionLabel.lineBreakMode = .byTruncatingTail
         selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         selectionLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -596,7 +910,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         clearSelectionButton.isBordered = false
         clearSelectionButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
         clearSelectionButton.imagePosition = .imageOnly
-        clearSelectionButton.contentTintColor = .tertiaryLabelColor
+        clearSelectionButton.contentTintColor = DesignTokens.textTertiary
         clearSelectionButton.toolTip = L10n.t("context.clear_selection")
         clearSelectionButton.target = self
         clearSelectionButton.action = #selector(clearSelectionTapped)
@@ -614,12 +928,10 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             pill.bezelStyle = .inline
             pill.isBordered = false
             pill.font = DesignTokens.captionFont(weight: .medium)
-            pill.contentTintColor = action.buildOnly ? .systemOrange : DesignTokens.accent
+            pill.contentTintColor = action.buildOnly ? DesignTokens.buildTint : DesignTokens.accent
             pill.wantsLayer = true
-            pill.layer?.backgroundColor = DesignTokens.surface.cgColor
-            pill.layer?.cornerRadius = 5
-            pill.layer?.borderWidth = 0.5
-            pill.layer?.borderColor = DesignTokens.border.cgColor
+            pill.layer?.backgroundColor = DesignTokens.pillBackground.cgColor
+            pill.layer?.cornerRadius = 6
             pill.toolTip = action.subtitle
             pill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             pill.translatesAutoresizingMaskIntoConstraints = false
@@ -630,83 +942,77 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
         [icon, selectionLabel, clearSelectionButton, selectionActionsStack].forEach(selectionRow.addSubview)
         NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 11),
-            icon.heightAnchor.constraint(equalToConstant: 11),
-            icon.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 12),
-            icon.topAnchor.constraint(equalTo: selectionRow.topAnchor, constant: 7),
+            icon.widthAnchor.constraint(equalToConstant: 12),
+            icon.heightAnchor.constraint(equalToConstant: 12),
+            icon.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 14),
+            icon.topAnchor.constraint(equalTo: selectionRow.topAnchor, constant: 4),
             selectionLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
             selectionLabel.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
             selectionLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearSelectionButton.leadingAnchor, constant: -4),
-            clearSelectionButton.trailingAnchor.constraint(equalTo: selectionRow.trailingAnchor, constant: -10),
+            clearSelectionButton.trailingAnchor.constraint(equalTo: selectionRow.trailingAnchor, constant: -12),
             clearSelectionButton.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
             clearSelectionButton.widthAnchor.constraint(equalToConstant: 16),
             clearSelectionButton.heightAnchor.constraint(equalToConstant: 16),
-            selectionActionsStack.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 12),
-            selectionActionsStack.trailingAnchor.constraint(lessThanOrEqualTo: selectionRow.trailingAnchor, constant: -10),
-            selectionActionsStack.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 5),
+            selectionActionsStack.leadingAnchor.constraint(equalTo: selectionRow.leadingAnchor, constant: 14),
+            selectionActionsStack.trailingAnchor.constraint(lessThanOrEqualTo: selectionRow.trailingAnchor, constant: -12),
+            selectionActionsStack.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 6),
         ])
         selectionRow.translatesAutoresizingMaskIntoConstraints = false
         selectionRow.setAccessibilityIdentifier("sidecar.selection")
-        addSubview(selectionRow)
+        composerShell.addSubview(selectionRow)
         selectionHeight = selectionRow.heightAnchor.constraint(equalToConstant: 0)
         selectionHeight.isActive = true
         selectionRow.isHidden = true
     }
 
-    // MARK: - Transcript
+    private func buildInputCard() {
+        inputCard.fillColor = DesignTokens.fieldBackground
+        inputCard.strokeColor = DesignTokens.composerBorder
+        inputCard.strokeWidth = 0.75
+        inputCard.radius = DesignTokens.composerRadius - 1
+        inputCard.translatesAutoresizingMaskIntoConstraints = false
+        composerShell.addSubview(inputCard)
 
-    private func buildTranscript() {
-        transcriptWeb.translatesAutoresizingMaskIntoConstraints = false
-        transcriptWeb.configure(emptyTitle: L10n.t("empty.title"),
-                                emptySubtitle: L10n.t("empty.subtitle"),
-                                copy: L10n.t("transcript.copy"),
-                                copied: L10n.t("transcript.copied"),
-                                thinking: L10n.t("transcript.thinking"))
-        transcriptWeb.onOpenURL = { url in
-            NSWorkspace.shared.open(url)
-        }
-        transcriptWeb.onCopy = { text in
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        }
-        transcriptWeb.onRetry = { [weak self] in self?.onRetry?() }
+        // Attachment bar (inside the composer card above the text input)
+        attachmentBar.isHidden = true
+        attachmentBar.translatesAutoresizingMaskIntoConstraints = false
 
-        let transcript = NSView()
-        transcript.translatesAutoresizingMaskIntoConstraints = false
-        transcript.addSubview(transcriptWeb)
+        attachmentStack.orientation = .horizontal
+        attachmentStack.alignment = .centerY
+        attachmentStack.spacing = 6
+        attachmentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        attachmentTokens.font = DesignTokens.captionFont()
+        attachmentTokens.textColor = DesignTokens.textTertiary
+        attachmentTokens.alignment = .right
+        attachmentTokens.setContentHuggingPriority(.required, for: .horizontal)
+        attachmentTokens.setContentCompressionResistancePriority(.required, for: .horizontal)
+        attachmentTokens.translatesAutoresizingMaskIntoConstraints = false
+
+        let attScroll = NSScrollView()
+        attScroll.drawsBackground = false
+        attScroll.hasHorizontalScroller = false
+        attScroll.hasVerticalScroller = false
+        attScroll.documentView = attachmentStack
+        attScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        [attScroll, attachmentTokens].forEach(attachmentBar.addSubview)
         NSLayoutConstraint.activate([
-            transcriptWeb.leadingAnchor.constraint(equalTo: transcript.leadingAnchor),
-            transcriptWeb.trailingAnchor.constraint(equalTo: transcript.trailingAnchor),
-            transcriptWeb.topAnchor.constraint(equalTo: transcript.topAnchor),
-            transcriptWeb.bottomAnchor.constraint(equalTo: transcript.bottomAnchor),
+            attScroll.leadingAnchor.constraint(equalTo: attachmentBar.leadingAnchor, constant: 12),
+            attScroll.topAnchor.constraint(equalTo: attachmentBar.topAnchor, constant: 6),
+            attScroll.bottomAnchor.constraint(equalTo: attachmentBar.bottomAnchor, constant: -2),
+            attScroll.trailingAnchor.constraint(equalTo: attachmentTokens.leadingAnchor, constant: -8),
+            attachmentStack.leadingAnchor.constraint(equalTo: attScroll.contentView.leadingAnchor),
+            attachmentStack.topAnchor.constraint(equalTo: attScroll.contentView.topAnchor),
+            attachmentStack.bottomAnchor.constraint(equalTo: attScroll.contentView.bottomAnchor),
+            attachmentStack.trailingAnchor.constraint(greaterThanOrEqualTo: attScroll.contentView.trailingAnchor),
+            attachmentTokens.trailingAnchor.constraint(equalTo: attachmentBar.trailingAnchor, constant: -14),
+            attachmentTokens.centerYAnchor.constraint(equalTo: attachmentBar.centerYAnchor),
         ])
-        addSubview(transcript)
-        expandedViews.append(transcript)
-        transcriptView = transcript
+        attachmentHeight = attachmentBar.heightAnchor.constraint(equalToConstant: 0)
+        attachmentHeight.isActive = true
 
-        let separator = NSView()
-        separator.wantsLayer = true
-        separator.layer?.backgroundColor = DesignTokens.border.cgColor
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(separator)
-        expandedViews.append(separator)
-        NSLayoutConstraint.activate([
-            separator.heightAnchor.constraint(equalToConstant: 1),
-        ])
-        transcriptSeparator = separator
-    }
-
-    // MARK: - Input
-
-    private func buildInput() {
-        let fieldContainer = NSView()
-        fieldContainer.wantsLayer = true
-        fieldContainer.layer?.cornerRadius = 8
-        fieldContainer.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.55).cgColor
-        fieldContainer.layer?.borderWidth = 0.5
-        fieldContainer.layer?.borderColor = DesignTokens.border.cgColor
-        fieldContainer.translatesAutoresizingMaskIntoConstraints = false
-
+        // Multi-line composer text view
         inputTextView.isRichText = false
         inputTextView.drawsBackground = false
         inputTextView.font = DesignTokens.bodyFont()
@@ -726,15 +1032,19 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         inputTextView.isAutomaticTextReplacementEnabled = false
         inputTextView.delegate = self
         inputTextView.onSend = { [weak self] in self?.sendTapped() }
+        inputTextView.onFocusChange = { [weak self] focused in
+            guard let self else { return }
+            self.inputCard.strokeColor = focused
+                ? DesignTokens.composerBorderFocused
+                : DesignTokens.composerBorder
+        }
         inputTextView.setAccessibilityIdentifier("sidecar.input")
 
         inputScroll.drawsBackground = false
         inputScroll.hasHorizontalScroller = false
         inputScroll.autohidesScrollers = true
-        // Overlay scrollers do not steal width from the clip view, so showing
-        // the vertical scroller cannot rewrap the text or clip its right edge.
         inputScroll.scrollerStyle = .overlay
-        inputTextView.frame = NSRect(x: 0, y: 0, width: 0, height: 20)
+        inputTextView.frame = NSRect(x: 0, y: 0, width: 0, height: 44)
         inputScroll.documentView = inputTextView
         inputScroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -744,282 +1054,86 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         inputPlaceholder.isEnabled = false
         inputPlaceholder.translatesAutoresizingMaskIntoConstraints = false
 
-        sendButton.bezelStyle = .inline
-        sendButton.isBordered = false
-        sendButton.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: nil)
-        sendButton.imagePosition = .imageOnly
-        sendButton.contentTintColor = .controlAccentColor
-        sendButton.toolTip = L10n.t("input.send.tooltip")
-        sendButton.target = self
-        sendButton.action = #selector(sendTapped)
-        sendButton.translatesAutoresizingMaskIntoConstraints = false
-        sendButton.setAccessibilityIdentifier("sidecar.send")
+        inputTextHeight = inputScroll.heightAnchor.constraint(equalToConstant: 44)
+        inputTextHeight.isActive = true
 
-        [inputPlaceholder, inputScroll, sendButton].forEach(fieldContainer.addSubview)
+        // Bottom integrated controls row: [+] [Plan/Build]  ...  [Auto (Model)] [↑]
+        attachButton = HoverIconButton(
+            symbol: "plus",
+            pointSize: 14,
+            weight: .medium,
+            tooltip: L10n.t("composer.attach.tooltip"),
+            identifier: "sidecar.attach",
+            target: self, action: #selector(attachButtonTapped))
+
+        modePill = HoverPillButton(
+            title: L10n.t("mode.plan"),
+            symbol: "eye",
+            showsChevron: false,
+            font: DesignTokens.secondaryFont(weight: .medium),
+            height: 28,
+            horizontalPadding: 10,
+            identifier: "sidecar.agent")
+        modePill.onClick = { [weak self] in self?.toggleAgentMode() }
+
+        modelPill = HoverPillButton(
+            title: L10n.t("model.auto"),
+            symbol: nil,
+            showsChevron: true,
+            font: DesignTokens.secondaryFont(weight: .medium),
+            height: 28,
+            horizontalPadding: 11,
+            identifier: "sidecar.model")
+        modelPill.idleFill = DesignTokens.pillBackground
+        modelPill.hoverFill = DesignTokens.pillHoverBackground
+        modelPill.tintColor = DesignTokens.textSecondary
+        modelPill.hoverTintColor = DesignTokens.textPrimary
+        modelPill.toolTip = L10n.t("header.model.tooltip")
+        modelPill.onClick = { [weak self] in self?.showModelPicker() }
+        modelPillMaxWidth = modelPill.widthAnchor.constraint(lessThanOrEqualToConstant: 190)
+        modelPillMaxWidth.isActive = true
+
+        sendButton = SendCircleButton(identifier: "sidecar.send")
+        sendButton.toolTip = L10n.t("input.send.tooltip")
+        sendButton.onClick = { [weak self] in self?.sendTapped() }
+
+        let controlsSpacer = NSView()
+        controlsSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        controlsSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let controlsRow = NSStackView(views: [
+            attachButton, modePill, controlsSpacer, modelPill, sendButton,
+        ])
+        controlsRow.orientation = .horizontal
+        controlsRow.alignment = .centerY
+        controlsRow.spacing = 6
+        controlsRow.translatesAutoresizingMaskIntoConstraints = false
+
+        [attachmentBar, inputPlaceholder, inputScroll, controlsRow].forEach(inputCard.addSubview)
         NSLayoutConstraint.activate([
-            inputScroll.leadingAnchor.constraint(equalTo: fieldContainer.leadingAnchor, constant: 9),
-            inputScroll.topAnchor.constraint(equalTo: fieldContainer.topAnchor, constant: 7),
-            inputScroll.bottomAnchor.constraint(equalTo: fieldContainer.bottomAnchor, constant: -7),
-            inputScroll.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
+            attachmentBar.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor),
+            attachmentBar.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor),
+            attachmentBar.topAnchor.constraint(equalTo: inputCard.topAnchor),
+
+            inputScroll.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor, constant: 14),
+            inputScroll.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor, constant: -14),
+            inputScroll.topAnchor.constraint(equalTo: attachmentBar.bottomAnchor, constant: 12),
+
             inputPlaceholder.leadingAnchor.constraint(equalTo: inputScroll.leadingAnchor),
             inputPlaceholder.topAnchor.constraint(equalTo: inputScroll.topAnchor, constant: 1),
             inputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: inputScroll.trailingAnchor),
-            sendButton.trailingAnchor.constraint(equalTo: fieldContainer.trailingAnchor, constant: -6),
-            sendButton.bottomAnchor.constraint(equalTo: fieldContainer.bottomAnchor, constant: -7),
-            sendButton.widthAnchor.constraint(equalToConstant: 20),
-            sendButton.heightAnchor.constraint(equalToConstant: 20),
+
+            controlsRow.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor, constant: 10),
+            controlsRow.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor, constant: -10),
+            controlsRow.topAnchor.constraint(equalTo: inputScroll.bottomAnchor, constant: 8),
+            controlsRow.bottomAnchor.constraint(equalTo: inputCard.bottomAnchor, constant: -10),
+            controlsRow.heightAnchor.constraint(equalToConstant: 32),
         ])
-        inputTextHeight = inputScroll.heightAnchor.constraint(equalToConstant: 20)
-        inputTextHeight.isActive = true
-
-        let bar = NSView()
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        bar.addSubview(fieldContainer)
-        NSLayoutConstraint.activate([
-            fieldContainer.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
-            fieldContainer.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
-        ])
-        narrowInputConstraints = [
-            fieldContainer.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 10),
-            fieldContainer.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
-        ]
-        let fillWidth = fieldContainer.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -64)
-        // Must stay below windowSizeStayPut (500) so the composer stretches
-        // toward 780pt without shrinking the window's root view to 780 + 64.
-        fillWidth.priority = .init(250)
-        wideInputConstraints = [
-            fieldContainer.centerXAnchor.constraint(equalTo: bar.centerXAnchor),
-            fieldContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 780),
-            fillWidth,
-            fieldContainer.leadingAnchor.constraint(greaterThanOrEqualTo: bar.leadingAnchor, constant: 16),
-        ]
-        NSLayoutConstraint.activate(narrowInputConstraints)
-        addSubview(bar)
-        expandedViews.append(bar)
-        inputBar = bar
     }
-
-    override func layout() {
-        super.layout()
-        updateInputHeight()
-        updateHistorySidebarWidthForBounds()
-    }
-
-    private func updateInputHeight() {
-        guard let container = inputTextView.textContainer,
-              let layout = inputTextView.layoutManager else { return }
-        let width = max(20, inputScroll.contentSize.width)
-        let line = inputTextView.font?.boundingRectForFont.height ?? 17
-        // The text view's frame drives both wrapping (width) and scrolling
-        // (height). Autoresizing can leave it wider than the clip view by the
-        // initial 300pt seed frame, and then text wraps off-screen. Pin it to
-        // the visible width and let it grow to the full used height; the scroll
-        // view alone is capped at 132.
-        let docHeight = max(inputTextView.frame.height, line)
-        if abs(inputTextView.frame.width - width) > 0.5 ||
-            abs(inputTextView.frame.height - docHeight) > 0.5 {
-            inputTextView.frame = NSRect(x: 0, y: 0, width: width, height: docHeight)
-        }
-        if abs(container.containerSize.width - width) > 0.5 {
-            container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        }
-        layout.ensureLayout(for: container)
-        let used = layout.usedRect(for: container).height
-        let full = max(used + 4, line)
-        if abs(inputTextView.frame.height - full) > 0.5 {
-            inputTextView.frame = NSRect(x: 0, y: 0, width: width, height: full)
-        }
-        let target = min(full, 132)
-        if ProcessInfo.processInfo.environment["NOTIONALIA_TRACE"] != nil {
-            Log.write("composer: content=\(inputScroll.contentSize.width)x\(inputScroll.contentSize.height) container=\(container.containerSize.width) textWidth=\(inputTextView.frame.width) docWidth=\(inputScroll.documentView?.frame.width ?? 0) used=\(used) line=\(line) target=\(target) current=\(inputTextHeight.constant)")
-        }
-        guard abs(inputTextHeight.constant - target) > 0.5 else { return }
-        inputTextHeight.constant = target
-        inputScroll.hasVerticalScroller = used + 4 > 132
-    }
-
-    private func updateInputAppearance() {
-        inputPlaceholder.isHidden = !inputTextView.string.isEmpty
-        updateInputHeight()
-    }
-
-    func textDidChange(_ notification: Notification) {
-        guard notification.object as? NSTextView === inputTextView else { return }
-        let new = inputTextView.string
-        if previousInputText.isEmpty && new == "/" {
-            inputTextView.string = ""
-            previousInputText = ""
-            updateInputAppearance()
-            onSlashCommand?()
-            return
-        }
-        if let location = mentionInsertion(from: previousInputText, to: new) {
-            inputTextView.string = previousInputText
-            inputTextView.setSelectedRange(NSRange(location: location, length: 0))
-            updateInputAppearance()
-            onMention?()
-        }
-        previousInputText = inputTextView.string
-        updateInputAppearance()
-    }
-
-    /// The index (UTF-16) of an `@` inserted after whitespace, or nil.
-    private func mentionInsertion(from old: String, to new: String) -> Int? {
-        guard new.count == old.count + 1 else { return nil }
-        var i = new.startIndex
-        var j = old.startIndex
-        while i < new.endIndex, j < old.endIndex, new[i] == old[j] {
-            i = new.index(after: i)
-            j = old.index(after: j)
-        }
-        guard i < new.endIndex, new[i] == "@" else { return nil }
-        if i > new.startIndex {
-            let previous = new[new.index(before: i)]
-            guard previous.isWhitespace || previous == "\n" else { return nil }
-        }
-        return new[..<i].utf16.count
-    }
-
-    // MARK: - Attachments
-
-    private func buildAttachmentBar() {
-        attachmentBar.isHidden = true
-        attachmentBar.translatesAutoresizingMaskIntoConstraints = false
-
-        attachmentStack.orientation = .horizontal
-        attachmentStack.alignment = .centerY
-        attachmentStack.spacing = 6
-        attachmentStack.translatesAutoresizingMaskIntoConstraints = false
-
-        attachmentTokens.font = DesignTokens.captionFont()
-        attachmentTokens.textColor = DesignTokens.textTertiary
-        attachmentTokens.alignment = .right
-        attachmentTokens.setContentHuggingPriority(.required, for: .horizontal)
-        attachmentTokens.setContentCompressionResistancePriority(.required, for: .horizontal)
-        attachmentTokens.translatesAutoresizingMaskIntoConstraints = false
-
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = false
-        scroll.hasVerticalScroller = false
-        scroll.documentView = attachmentStack
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        [scroll, attachmentTokens].forEach(attachmentBar.addSubview)
-        NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: attachmentBar.leadingAnchor, constant: 12),
-            scroll.topAnchor.constraint(equalTo: attachmentBar.topAnchor, constant: 2),
-            scroll.bottomAnchor.constraint(equalTo: attachmentBar.bottomAnchor, constant: -2),
-            scroll.trailingAnchor.constraint(equalTo: attachmentTokens.leadingAnchor, constant: -8),
-            attachmentStack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            attachmentStack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            attachmentStack.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor),
-            attachmentStack.trailingAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.trailingAnchor),
-            attachmentTokens.trailingAnchor.constraint(equalTo: attachmentBar.trailingAnchor, constant: -14),
-            attachmentTokens.centerYAnchor.constraint(equalTo: attachmentBar.centerYAnchor),
-        ])
-        addSubview(attachmentBar)
-        expandedViews.append(attachmentBar)
-        attachmentHeight = attachmentBar.heightAnchor.constraint(equalToConstant: 0)
-        attachmentHeight.isActive = true
-    }
-
-    func insertMention(_ title: String) {
-        inputTextView.insertMention(title)
-        previousInputText = inputTextView.string
-        updateInputAppearance()
-        window?.makeFirstResponder(inputTextView)
-    }
-
-    func addAttachment(id: String, title: String) {
-        guard !attachmentStack.arrangedSubviews.contains(where: {
-            ($0 as? AttachmentChip)?.id == id
-        }) else { return }
-        let chip = AttachmentChip(id: id, title: title)
-        chip.onRemove = { [weak self] id in self?.onAttachmentRemove?(id) }
-        attachmentStack.addArrangedSubview(chip)
-        attachmentHeight.constant = 34
-        attachmentBar.isHidden = false
-    }
-
-    func removeAttachment(id: String) {
-        guard let chip = attachmentStack.arrangedSubviews.first(where: {
-            ($0 as? AttachmentChip)?.id == id
-        }) else { return }
-        attachmentStack.removeArrangedSubview(chip)
-        chip.removeFromSuperview()
-        if attachmentStack.arrangedSubviews.isEmpty {
-            attachmentHeight.constant = 0
-            attachmentBar.isHidden = true
-        }
-    }
-
-    func clearAttachments() {
-        for view in attachmentStack.arrangedSubviews {
-            attachmentStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        attachmentHeight.constant = 0
-        attachmentBar.isHidden = true
-        attachmentTokens.stringValue = ""
-    }
-
-    func setAttachmentTokens(_ text: String) {
-        attachmentTokens.stringValue = text
-    }
-
-    func showPagePicker(onQuery: @escaping (String) -> [PagePickerViewController.Page],
-                        onPick: @escaping (PagePickerViewController.Page) -> Void) {
-        pagePicker?.performClose(nil)
-        let controller = PagePickerViewController()
-        controller.onQuery = onQuery
-        controller.onPick = { [weak self] page in
-            self?.pagePicker?.performClose(nil)
-            self?.pagePicker = nil
-            onPick(page)
-        }
-        controller.onCancel = { [weak self] in
-            self?.pagePicker?.performClose(nil)
-            self?.pagePicker = nil
-        }
-        let popover = NSPopover()
-        popover.contentViewController = controller
-        popover.behavior = .transient
-        popover.animates = false
-        popover.show(relativeTo: inputTextView.bounds, of: inputTextView,
-                     preferredEdge: .maxY)
-        pagePicker = popover
-    }
-
-    func showQuickActionPicker(onQuery: @escaping (String) -> [QuickAction],
-                               onPick: @escaping (QuickAction) -> Void) {
-        quickActionPicker?.performClose(nil)
-        let controller = QuickActionPickerViewController()
-        controller.onQuery = onQuery
-        controller.onPick = { [weak self] action in
-            self?.quickActionPicker?.performClose(nil)
-            self?.quickActionPicker = nil
-            onPick(action)
-        }
-        controller.onCancel = { [weak self] in
-            self?.quickActionPicker?.performClose(nil)
-            self?.quickActionPicker = nil
-        }
-        let popover = NSPopover()
-        popover.contentViewController = controller
-        popover.behavior = .transient
-        popover.animates = false
-        popover.show(relativeTo: inputTextView.bounds, of: inputTextView,
-                     preferredEdge: .maxY)
-        quickActionPicker = popover
-    }
-
-
-    // MARK: - Tool activity
 
     private func buildToolBar() {
-        toolBar.wantsLayer = true
-        toolBar.layer?.backgroundColor = DesignTokens.surface.cgColor
+        toolBar.fillColor = DesignTokens.surface
+        toolBar.radius = 8
         toolBar.isHidden = true
         toolBar.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1035,49 +1149,26 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
         [toolSpinner, toolLabel].forEach(toolBar.addSubview)
         NSLayoutConstraint.activate([
-            toolSpinner.leadingAnchor.constraint(equalTo: toolBar.leadingAnchor, constant: 14),
+            toolSpinner.leadingAnchor.constraint(equalTo: toolBar.leadingAnchor, constant: 12),
             toolSpinner.centerYAnchor.constraint(equalTo: toolBar.centerYAnchor),
             toolSpinner.widthAnchor.constraint(equalToConstant: 12),
             toolSpinner.heightAnchor.constraint(equalToConstant: 12),
             toolLabel.leadingAnchor.constraint(equalTo: toolSpinner.trailingAnchor, constant: 7),
-            toolLabel.trailingAnchor.constraint(lessThanOrEqualTo: toolBar.trailingAnchor, constant: -14),
+            toolLabel.trailingAnchor.constraint(lessThanOrEqualTo: toolBar.trailingAnchor, constant: -12),
             toolLabel.centerYAnchor.constraint(equalTo: toolBar.centerYAnchor),
         ])
-        addSubview(toolBar)
-        expandedViews.append(toolBar)
+        composerDock.addSubview(toolBar)
         toolHeight = toolBar.heightAnchor.constraint(equalToConstant: 0)
         toolHeight.isActive = true
     }
 
-    func showTool(_ name: String?) {
-        let display = name.map { value -> String in
-            let prefix = "\(mcpServer)_"
-            return value.lowercased().hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
-        }
-        toolLabel.stringValue = display.map { L10n.t("tool.using", $0) } ?? L10n.t("tool.running")
-        toolHeight.constant = 22
-        toolBar.isHidden = false
-        toolSpinner.startAnimation(nil)
-    }
-
-    func hideTool() {
-        toolSpinner.stopAnimation(nil)
-        toolHeight.constant = 0
-        toolBar.isHidden = true
-    }
-
-    // MARK: - Permission
-
     private func buildPermissionBar() {
-        permissionBar.wantsLayer = true
-        permissionBar.layer?.backgroundColor = DesignTokens.surface.cgColor
+        permissionBar.fillColor = DesignTokens.surface
+        permissionBar.strokeColor = DesignTokens.composerBorder
+        permissionBar.strokeWidth = 0.75
+        permissionBar.radius = 12
         permissionBar.isHidden = true
         permissionBar.translatesAutoresizingMaskIntoConstraints = false
-
-        let topLine = NSView()
-        topLine.wantsLayer = true
-        topLine.layer?.backgroundColor = DesignTokens.border.cgColor
-        topLine.translatesAutoresizingMaskIntoConstraints = false
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: nil)?
@@ -1126,154 +1217,52 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
         let buttons = NSStackView(views: [permissionAllowButton, permissionAlwaysButton, permissionDenyButton])
         buttons.orientation = .horizontal
-        buttons.spacing = 10
-        buttons.alignment = .centerY
+        buttons.spacing = 12
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        permissionPreviewBox.wantsLayer = true
-        permissionPreviewBox.layer?.backgroundColor = DesignTokens.background.cgColor
-        permissionPreviewBox.layer?.cornerRadius = 6
-        permissionPreviewBox.layer?.borderWidth = 0.5
-        permissionPreviewBox.layer?.borderColor = DesignTokens.border.cgColor
+        permissionPreviewBox.fillColor = DesignTokens.fieldBackground
+        permissionPreviewBox.strokeColor = DesignTokens.border
+        permissionPreviewBox.strokeWidth = 0.5
+        permissionPreviewBox.radius = 6
         permissionPreviewBox.isHidden = true
         permissionPreviewBox.translatesAutoresizingMaskIntoConstraints = false
 
         permissionPreviewLabel.font = DesignTokens.monoFont()
         permissionPreviewLabel.textColor = DesignTokens.textSecondary
         permissionPreviewLabel.maximumNumberOfLines = 8
-        permissionPreviewLabel.lineBreakMode = .byTruncatingTail
+        permissionPreviewLabel.lineBreakMode = .byWordWrapping
         permissionPreviewLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        permissionPreviewLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         permissionPreviewLabel.translatesAutoresizingMaskIntoConstraints = false
         permissionPreviewBox.addSubview(permissionPreviewLabel)
+
+        [icon, labels, permissionPreviewBox, buttons].forEach(permissionBar.addSubview)
         NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 12),
+            icon.topAnchor.constraint(equalTo: permissionBar.topAnchor, constant: 11),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+            labels.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            labels.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -12),
+            labels.topAnchor.constraint(equalTo: permissionBar.topAnchor, constant: 8),
+            permissionPreviewBox.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 12),
+            permissionPreviewBox.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -12),
+            permissionPreviewBox.topAnchor.constraint(equalTo: labels.bottomAnchor, constant: 6),
             permissionPreviewLabel.leadingAnchor.constraint(equalTo: permissionPreviewBox.leadingAnchor, constant: 8),
             permissionPreviewLabel.trailingAnchor.constraint(equalTo: permissionPreviewBox.trailingAnchor, constant: -8),
             permissionPreviewLabel.topAnchor.constraint(equalTo: permissionPreviewBox.topAnchor, constant: 6),
             permissionPreviewLabel.bottomAnchor.constraint(equalTo: permissionPreviewBox.bottomAnchor, constant: -6),
+            buttons.leadingAnchor.constraint(equalTo: labels.leadingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: permissionBar.bottomAnchor, constant: -8),
         ])
-
-        [topLine, icon, labels, buttons, permissionPreviewBox].forEach(permissionBar.addSubview)
-        NSLayoutConstraint.activate([
-            topLine.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor),
-            topLine.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor),
-            topLine.topAnchor.constraint(equalTo: permissionBar.topAnchor),
-            topLine.heightAnchor.constraint(equalToConstant: 1),
-            icon.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 14),
-            icon.topAnchor.constraint(equalTo: permissionBar.topAnchor, constant: 14),
-            icon.widthAnchor.constraint(equalToConstant: 16),
-            icon.heightAnchor.constraint(equalToConstant: 16),
-            labels.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            labels.topAnchor.constraint(equalTo: permissionBar.topAnchor, constant: 8),
-            labels.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -10),
-            buttons.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -14),
-            buttons.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
-            permissionPreviewBox.leadingAnchor.constraint(equalTo: permissionBar.leadingAnchor, constant: 14),
-            permissionPreviewBox.trailingAnchor.constraint(equalTo: permissionBar.trailingAnchor, constant: -14),
-            permissionPreviewBox.topAnchor.constraint(equalTo: labels.bottomAnchor, constant: 8),
-        ])
-        addSubview(permissionBar)
-        expandedViews.append(permissionBar)
+        composerDock.addSubview(permissionBar)
         permissionHeight = permissionBar.heightAnchor.constraint(equalToConstant: 0)
         permissionHeight.isActive = true
     }
 
-    func showPermission(action: String, preview: WritePreview? = nil) {
-        let isWrite = preview?.isNotionWrite == true
-        permissionIsNotionWrite = isWrite
-        permissionTitle.stringValue = isWrite
-            ? L10n.t("permission.write_title")
-            : L10n.t("permission.title")
-        permissionTool.stringValue = preview?.headline ?? L10n.t("permission.tool", action)
-        permissionAllowButton.title = isWrite ? L10n.t("permission.apply") : L10n.t("permission.allow")
-        permissionAlwaysButton.title = isWrite ? L10n.t("permission.allow_session") : L10n.t("permission.always")
-        permissionDenyButton.title = isWrite ? L10n.t("permission.reject") : L10n.t("permission.deny")
-
-        let lines = preview?.detailLines ?? []
-        if lines.isEmpty {
-            permissionPreviewBox.isHidden = true
-            permissionPreviewLabel.stringValue = ""
-            permissionHeight.constant = 52
-        } else {
-            permissionPreviewLabel.attributedStringValue = Self.formatDiffPreview(lines)
-            permissionPreviewBox.isHidden = false
-            let shown = min(lines.count, 8)
-            permissionHeight.constant = CGFloat(66 + shown * 15)
-        }
-        permissionBar.isHidden = false
-        Log.write("permission: card shown for \(action) (previewLines=\(lines.count))")
-    }
-
-    private static func formatDiffPreview(_ lines: [String]) -> NSAttributedString {
-        let out = NSMutableAttributedString()
-        let font = DesignTokens.monoFont()
-        for (i, line) in lines.prefix(8).enumerated() {
-            let color: NSColor
-            if line.hasPrefix("+ ") {
-                color = DesignTokens.success
-            } else if line.hasPrefix("- ") {
-                color = DesignTokens.danger
-            } else {
-                color = DesignTokens.textSecondary
-            }
-            let suffix = i + 1 < min(lines.count, 8) ? "\n" : ""
-            out.append(NSAttributedString(string: line + suffix, attributes: [
-                .font: font,
-                .foregroundColor: color,
-            ]))
-        }
-        return out
-    }
-
-    func hidePermission() {
-        permissionHeight.constant = 0
-        permissionBar.isHidden = true
-        permissionPreviewBox.isHidden = true
-    }
-
-    @objc private func permissionAllowTapped() { replyPermission("once") }
-    @objc private func permissionAlwaysTapped() {
-        replyPermission(permissionIsNotionWrite ? "session" : "always")
-    }
-    @objc private func permissionDenyTapped() { replyPermission("reject") }
-
-    private func replyPermission(_ decision: String) {
-        hidePermission()
-        onPermissionReply?(decision)
-    }
-
-    // MARK: - Footer
-
-    private func buildFooter() {
-        footerButton.bezelStyle = .inline
-        footerButton.isBordered = false
-        footerButton.alignment = .left
-        footerButton.font = DesignTokens.monoFont()
-        footerButton.contentTintColor = .tertiaryLabelColor
-        footerButton.target = self
-        footerButton.action = #selector(copyFooter)
-        footerButton.toolTip = L10n.t("footer.copy.tooltip")
-        footerButton.translatesAutoresizingMaskIntoConstraints = false
-        footerButton.setAccessibilityIdentifier("sidecar.footer")
-
-        let bar = NSView()
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        bar.addSubview(footerButton)
-        NSLayoutConstraint.activate([
-            bar.heightAnchor.constraint(equalToConstant: 26),
-            footerButton.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
-            footerButton.trailingAnchor.constraint(lessThanOrEqualTo: bar.trailingAnchor, constant: -12),
-            footerButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-        ])
-        addSubview(bar)
-        expandedViews.append(bar)
-    }
-
-    // MARK: - Trust banner
+    // MARK: - Banners
 
     private func buildTrustBar() {
-        trustBar.wantsLayer = true
-        trustBar.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
+        trustBar.fillColor = NSColor.systemOrange.withAlphaComponent(0.12)
         trustBar.translatesAutoresizingMaskIntoConstraints = false
 
         trustLabel.stringValue = L10n.t("onboarding.accessibility")
@@ -1281,9 +1270,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustLabel.textColor = .labelColor
         trustLabel.lineBreakMode = .byWordWrapping
         trustLabel.maximumNumberOfLines = 2
-        // The label's one-line intrinsic width is wider than a 440pt panel.
-        // Let it wrap/compress instead of forcing the whole content view
-        // (and the header's close button) past the window edge.
         trustLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         trustLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         trustLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1292,7 +1278,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         trustButton.bezelStyle = .inline
         trustButton.isBordered = false
         trustButton.font = DesignTokens.secondaryFont(weight: .medium)
-        trustButton.contentTintColor = .controlAccentColor
+        trustButton.contentTintColor = DesignTokens.accent
         trustButton.target = self
         trustButton.action = #selector(openAccessibilityTapped)
         trustButton.translatesAutoresizingMaskIntoConstraints = false
@@ -1305,17 +1291,14 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             trustButton.trailingAnchor.constraint(equalTo: trustBar.trailingAnchor, constant: -12),
             trustButton.centerYAnchor.constraint(equalTo: trustBar.centerYAnchor),
         ])
-        addSubview(trustBar)
+        mainArea.addSubview(trustBar)
         trustHeight = trustBar.heightAnchor.constraint(equalToConstant: 0)
         trustHeight.isActive = true
         trustBar.isHidden = true
     }
 
-    // MARK: - Workspace guard banner
-
     private func buildGuardBar() {
-        guardBar.wantsLayer = true
-        guardBar.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.10).cgColor
+        guardBar.fillColor = NSColor.systemRed.withAlphaComponent(0.10)
         guardBar.translatesAutoresizingMaskIntoConstraints = false
 
         guardLabel.stringValue = L10n.t("guard.warning")
@@ -1331,7 +1314,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardButton.bezelStyle = .inline
         guardButton.isBordered = false
         guardButton.font = DesignTokens.secondaryFont(weight: .medium)
-        guardButton.contentTintColor = .controlAccentColor
+        guardButton.contentTintColor = DesignTokens.accent
         guardButton.target = self
         guardButton.action = #selector(repairGuardTapped)
         guardButton.translatesAutoresizingMaskIntoConstraints = false
@@ -1344,13 +1327,13 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             guardButton.trailingAnchor.constraint(equalTo: guardBar.trailingAnchor, constant: -12),
             guardButton.centerYAnchor.constraint(equalTo: guardBar.centerYAnchor),
         ])
-        addSubview(guardBar)
+        mainArea.addSubview(guardBar)
         guardHeight = guardBar.heightAnchor.constraint(equalToConstant: 0)
         guardHeight.isActive = true
         guardBar.isHidden = true
     }
 
-    // MARK: - Capsule
+    // MARK: - Capsule & Chrome helpers
 
     private func buildCapsule() {
         capsuleButton.title = L10n.t("capsule.title")
@@ -1363,10 +1346,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         capsuleButton.toolTip = L10n.t("capsule.tooltip")
         capsuleButton.cell?.lineBreakMode = .byTruncatingTail
         capsuleButton.alignment = .left
-        // The capsule spans the whole width and its title is the page title.
-        // At the default resistance it sets a hard minimum for the panel width
-        // (a long title made the content view 591pt wide inside a 440pt
-        // window), so let it compress and truncate instead.
         capsuleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         capsuleButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
         capsuleButton.target = self
@@ -1383,85 +1362,9 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         capsuleButton.isHidden = true
     }
 
-    private func buildHistorySidebar() {
-        historySidebar.wantsLayer = true
-        historySidebar.layer?.backgroundColor = DesignTokens.surface.cgColor
-        historySidebar.layer?.masksToBounds = true
-        historySidebar.translatesAutoresizingMaskIntoConstraints = false
-        historySidebar.isHidden = true
-
-        // Fixed-width inner container (230pt) clipped by historySidebar so
-        // toggling width between 0 and 230 never produces constraint conflicts.
-        let inner = NSView()
-        inner.translatesAutoresizingMaskIntoConstraints = false
-
-        let heading = NSTextField(labelWithString: L10n.t("history.title"))
-        heading.font = DesignTokens.secondaryFont(weight: .semibold)
-        heading.textColor = DesignTokens.textSecondary
-        heading.translatesAutoresizingMaskIntoConstraints = false
-
-        historySidebarStack.orientation = .vertical
-        historySidebarStack.alignment = .leading
-        historySidebarStack.spacing = 2
-        historySidebarStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let doc = FlippedView()
-        doc.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(historySidebarStack)
-
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        scroll.documentView = doc
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        let divider = NSView()
-        divider.wantsLayer = true
-        divider.layer?.backgroundColor = DesignTokens.border.cgColor
-        divider.translatesAutoresizingMaskIntoConstraints = false
-
-        [heading, scroll, divider].forEach(inner.addSubview)
-        historySidebar.addSubview(inner)
-        addSubview(historySidebar)
-
-        historySidebarWidth = historySidebar.widthAnchor.constraint(equalToConstant: 0)
-        NSLayoutConstraint.activate([
-            historySidebarWidth,
-            inner.leadingAnchor.constraint(equalTo: historySidebar.leadingAnchor),
-            inner.topAnchor.constraint(equalTo: historySidebar.topAnchor),
-            inner.bottomAnchor.constraint(equalTo: historySidebar.bottomAnchor),
-            inner.widthAnchor.constraint(equalToConstant: 230),
-
-            heading.leadingAnchor.constraint(equalTo: inner.leadingAnchor, constant: 12),
-            heading.trailingAnchor.constraint(equalTo: inner.trailingAnchor, constant: -12),
-            heading.topAnchor.constraint(equalTo: inner.topAnchor, constant: 10),
-
-            scroll.leadingAnchor.constraint(equalTo: inner.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: divider.leadingAnchor),
-            scroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 8),
-            scroll.bottomAnchor.constraint(equalTo: inner.bottomAnchor, constant: -8),
-
-            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            historySidebarStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 8),
-            historySidebarStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -8),
-            historySidebarStack.topAnchor.constraint(equalTo: doc.topAnchor),
-            historySidebarStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
-
-            divider.trailingAnchor.constraint(equalTo: inner.trailingAnchor),
-            divider.topAnchor.constraint(equalTo: inner.topAnchor),
-            divider.bottomAnchor.constraint(equalTo: inner.bottomAnchor),
-            divider.widthAnchor.constraint(equalToConstant: 1),
-        ])
-    }
-
     private func buildCanvasBorders() {
         for border in [canvasLeftBorder, canvasTopBorder] {
-            border.wantsLayer = true
-            border.layer?.backgroundColor = DesignTokens.border.cgColor
+            border.fillColor = DesignTokens.border
             border.translatesAutoresizingMaskIntoConstraints = false
             border.isHidden = true
             addSubview(border)
@@ -1480,10 +1383,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     private func buildResizeHandles() {
-        // 8pt is well clear of the header buttons and the send button (both
-        // inset 10pt) but much easier to grab than the old 6pt strip. The
-        // horizontal strips stop at the vertical ones so the corners have a
-        // single owner.
         let strip: CGFloat = 8
         for handle in resizeHandles {
             handle.translatesAutoresizingMaskIntoConstraints = false
@@ -1514,135 +1413,478 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     // MARK: - Chrome layout
 
     private func layoutChrome() {
+        mainArea.translatesAutoresizingMaskIntoConstraints = false
+        stageArea.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(mainArea, positioned: .below, relativeTo: canvasLeftBorder)
+        addSubview(historyDividerHandle, positioned: .above, relativeTo: mainArea)
+        mainArea.addSubview(stageArea)
+
+        narrowComposerConstraints = [
+            composerDock.leadingAnchor.constraint(equalTo: stageArea.leadingAnchor, constant: 10),
+            composerDock.trailingAnchor.constraint(equalTo: stageArea.trailingAnchor, constant: -10),
+        ]
+        wideComposerWidthConstraint = composerDock.widthAnchor.constraint(equalToConstant: 640)
+        // Strictly above AppKit view content-hugging (250-251) so the composer
+        // reaches its responsive target width, and strictly below
+        // windowSizeStayPut (500) so it never shrinks or resizes the window.
+        wideComposerWidthConstraint.priority = .init(490)
+        wideComposerConstraints = [
+            composerDock.centerXAnchor.constraint(equalTo: stageArea.centerXAnchor),
+            wideComposerWidthConstraint,
+            composerDock.widthAnchor.constraint(lessThanOrEqualToConstant: 780),
+            composerDock.leadingAnchor.constraint(greaterThanOrEqualTo: stageArea.leadingAnchor, constant: 16),
+        ]
+
+        composerBottomConstraint = composerDock.bottomAnchor.constraint(equalTo: stageArea.bottomAnchor, constant: -12)
+        composerCenterYConstraint = composerDock.centerYAnchor.constraint(equalTo: stageArea.centerYAnchor, constant: 24)
+
         NSLayoutConstraint.activate([
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
             header.topAnchor.constraint(equalTo: topAnchor),
 
-            headerLine.leadingAnchor.constraint(equalTo: leadingAnchor),
-            headerLine.trailingAnchor.constraint(equalTo: trailingAnchor),
-            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor),
-            headerLine.heightAnchor.constraint(equalToConstant: 1),
-
             historySidebar.leadingAnchor.constraint(equalTo: leadingAnchor),
-            historySidebar.topAnchor.constraint(equalTo: headerLine.bottomAnchor),
+            historySidebar.topAnchor.constraint(equalTo: header.bottomAnchor),
             historySidebar.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            trustBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            trustBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            trustBar.topAnchor.constraint(equalTo: headerLine.bottomAnchor),
+            historyDividerHandle.centerXAnchor.constraint(equalTo: historySidebar.trailingAnchor),
+            historyDividerHandle.topAnchor.constraint(equalTo: header.bottomAnchor),
+            historyDividerHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
+            historyDividerHandle.widthAnchor.constraint(equalToConstant: 6),
 
-            guardBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            guardBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            mainArea.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
+            mainArea.trailingAnchor.constraint(equalTo: trailingAnchor),
+            mainArea.topAnchor.constraint(equalTo: header.bottomAnchor),
+            mainArea.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            trustBar.leadingAnchor.constraint(equalTo: mainArea.leadingAnchor),
+            trustBar.trailingAnchor.constraint(equalTo: mainArea.trailingAnchor),
+            trustBar.topAnchor.constraint(equalTo: mainArea.topAnchor),
+
+            guardBar.leadingAnchor.constraint(equalTo: mainArea.leadingAnchor),
+            guardBar.trailingAnchor.constraint(equalTo: mainArea.trailingAnchor),
             guardBar.topAnchor.constraint(equalTo: trustBar.bottomAnchor),
 
-            contextBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            contextBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            contextBar.topAnchor.constraint(equalTo: guardBar.bottomAnchor),
+            stageArea.leadingAnchor.constraint(equalTo: mainArea.leadingAnchor),
+            stageArea.trailingAnchor.constraint(equalTo: mainArea.trailingAnchor),
+            stageArea.topAnchor.constraint(equalTo: guardBar.bottomAnchor),
+            stageArea.bottomAnchor.constraint(equalTo: mainArea.bottomAnchor),
 
-            selectionRow.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            selectionRow.trailingAnchor.constraint(equalTo: trailingAnchor),
-            selectionRow.topAnchor.constraint(equalTo: contextBar.bottomAnchor),
+            transcriptView.leadingAnchor.constraint(equalTo: stageArea.leadingAnchor),
+            transcriptView.trailingAnchor.constraint(equalTo: stageArea.trailingAnchor),
+            transcriptView.topAnchor.constraint(equalTo: stageArea.topAnchor),
+            transcriptView.bottomAnchor.constraint(equalTo: composerDock.topAnchor, constant: -6),
 
-            transcriptSeparator.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            transcriptSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
-            transcriptSeparator.topAnchor.constraint(equalTo: selectionRow.bottomAnchor),
+            heroHeader.centerXAnchor.constraint(equalTo: stageArea.centerXAnchor),
+            heroHeader.bottomAnchor.constraint(equalTo: composerDock.topAnchor, constant: -38),
+            heroHeader.widthAnchor.constraint(lessThanOrEqualToConstant: 600),
+            heroHeader.leadingAnchor.constraint(greaterThanOrEqualTo: stageArea.leadingAnchor, constant: 24),
 
-            transcriptView.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            transcriptView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            transcriptView.topAnchor.constraint(equalTo: transcriptSeparator.bottomAnchor),
-            transcriptView.bottomAnchor.constraint(equalTo: toolBar.topAnchor),
+            heroSuggestions.centerXAnchor.constraint(equalTo: stageArea.centerXAnchor),
+            heroSuggestions.topAnchor.constraint(equalTo: composerDock.bottomAnchor, constant: 20),
 
-            toolBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            toolBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            toolBar.bottomAnchor.constraint(equalTo: permissionBar.topAnchor),
-
-            permissionBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            permissionBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            permissionBar.bottomAnchor.constraint(equalTo: attachmentBar.topAnchor),
-
-            attachmentBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            attachmentBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            attachmentBar.bottomAnchor.constraint(equalTo: inputBar.topAnchor),
-
-            inputBar.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            inputBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            inputBar.bottomAnchor.constraint(equalTo: footerButton.superview!.topAnchor),
-
-            footerButton.superview!.leadingAnchor.constraint(equalTo: historySidebar.trailingAnchor),
-            footerButton.superview!.trailingAnchor.constraint(equalTo: trailingAnchor),
-            footerButton.superview!.bottomAnchor.constraint(equalTo: bottomAnchor),
+            composerBottomConstraint,
         ])
+        NSLayoutConstraint.activate(narrowComposerConstraints)
+    }
+
+    // MARK: - Layout & composer sizing
+
+    override func layout() {
+        updateHistorySidebarWidthForBounds()
+        updateWideComposerWidthForBounds()
+        super.layout()
+        updateInputHeight()
+    }
+
+    /// Responsive composer width for full-content Canvas mode: scales
+    /// proportionally with the stage area (72%), floored at 520pt (with side
+    /// margins on narrow panes) and capped at 780pt to align with the
+    /// centered transcript reading column.
+    static func canvasComposerWidth(forStageWidth stageWidth: CGFloat) -> CGFloat {
+        guard stageWidth > 0 else { return 520 }
+        let maxAllowed = max(240, stageWidth - 32)
+        let floorWidth = min(max(240, stageWidth - 40), 520)
+        let proportional = floor(stageWidth * 0.72)
+        return min(maxAllowed, min(780, max(floorWidth, proportional)))
+    }
+
+    static func clampedHistorySidebarWidth(_ desired: CGFloat, totalWidth: CGFloat) -> CGFloat {
+        let maxForWindow = max(minHistorySidebarWidth, totalWidth - minCanvasStageWidth)
+        let upper = min(maxHistorySidebarWidth, maxForWindow)
+        return min(max(round(desired), minHistorySidebarWidth), upper)
+    }
+
+    private func updateWideComposerWidthForBounds() {
+        guard isCanvasMode else {
+            if lastSyncedColumnWidth != nil {
+                lastSyncedColumnWidth = nil
+                transcriptWeb.setColumnWidth(nil)
+            }
+            return
+        }
+        guard bounds.width > 0 else { return }
+        let stageWidth = max(0, bounds.width - historySidebarWidth.constant)
+        let target = Self.canvasComposerWidth(forStageWidth: stageWidth)
+        if abs(wideComposerWidthConstraint.constant - target) > 0.5 {
+            wideComposerWidthConstraint.constant = target
+        }
+        if lastSyncedColumnWidth != target {
+            lastSyncedColumnWidth = target
+            transcriptWeb.setColumnWidth(target)
+        }
+    }
+
+    private var baseInputHeight: CGFloat { isCanvasMode ? 52 : 44 }
+
+    private func updateInputHeight() {
+        guard let container = inputTextView.textContainer,
+              let layout = inputTextView.layoutManager else { return }
+        let width = max(20, inputScroll.contentSize.width)
+        let line = inputTextView.font?.boundingRectForFont.height ?? 19
+        let minHeight = baseInputHeight
+        let docHeight = max(inputTextView.frame.height, line)
+        if abs(inputTextView.frame.width - width) > 0.5 ||
+            abs(inputTextView.frame.height - docHeight) > 0.5 {
+            inputTextView.frame = NSRect(x: 0, y: 0, width: width, height: docHeight)
+        }
+        if abs(container.containerSize.width - width) > 0.5 {
+            container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        }
+        layout.ensureLayout(for: container)
+        let used = layout.usedRect(for: container).height
+        let full = max(used + 4, line)
+        if abs(inputTextView.frame.height - full) > 0.5 {
+            inputTextView.frame = NSRect(x: 0, y: 0, width: width, height: full)
+        }
+        let target = min(max(full, minHeight), composerMaxHeight)
+        guard abs(inputTextHeight.constant - target) > 0.5 else { return }
+        inputTextHeight.constant = target
+        inputScroll.hasVerticalScroller = full > composerMaxHeight
+    }
+
+    private func updateInputAppearance() {
+        let empty = inputTextView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        inputPlaceholder.isHidden = !inputTextView.string.isEmpty
+        if streaming {
+            sendButton.buttonState = .streaming
+        } else {
+            sendButton.buttonState = empty ? .idle : .ready
+        }
+        updateInputHeight()
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard notification.object as? NSTextView === inputTextView else { return }
+        let new = inputTextView.string
+        if previousInputText.isEmpty && new == "/" {
+            inputTextView.string = ""
+            previousInputText = ""
+            updateInputAppearance()
+            onSlashCommand?()
+            return
+        }
+        if let location = mentionInsertion(from: previousInputText, to: new) {
+            inputTextView.string = previousInputText
+            inputTextView.setSelectedRange(NSRange(location: location, length: 0))
+            updateInputAppearance()
+            onMention?()
+        }
+        previousInputText = inputTextView.string
+        updateInputAppearance()
+    }
+
+    private func mentionInsertion(from old: String, to new: String) -> Int? {
+        guard new.count == old.count + 1 else { return nil }
+        var i = new.startIndex
+        var j = old.startIndex
+        while i < new.endIndex, j < old.endIndex, new[i] == old[j] {
+            i = new.index(after: i)
+            j = old.index(after: j)
+        }
+        guard i < new.endIndex, new[i] == "@" else { return nil }
+        if i > new.startIndex {
+            let previous = new[new.index(before: i)]
+            guard previous.isWhitespace || previous == "\n" else { return nil }
+        }
+        return new[..<i].utf16.count
+    }
+
+    // MARK: - Attachments & Pickers
+
+    func insertMention(_ title: String) {
+        inputTextView.insertMention(title)
+        previousInputText = inputTextView.string
+        updateInputAppearance()
+        window?.makeFirstResponder(inputTextView)
+    }
+
+    func addAttachment(id: String, title: String) {
+        guard !attachmentStack.arrangedSubviews.contains(where: {
+            ($0 as? AttachmentChip)?.id == id
+        }) else { return }
+        let chip = AttachmentChip(id: id, title: title)
+        chip.onRemove = { [weak self] id in self?.onAttachmentRemove?(id) }
+        attachmentStack.addArrangedSubview(chip)
+        attachmentHeight.constant = 36
+        attachmentBar.isHidden = false
+    }
+
+    func removeAttachment(id: String) {
+        guard let chip = attachmentStack.arrangedSubviews.first(where: {
+            ($0 as? AttachmentChip)?.id == id
+        }) else { return }
+        attachmentStack.removeArrangedSubview(chip)
+        chip.removeFromSuperview()
+        if attachmentStack.arrangedSubviews.isEmpty {
+            attachmentHeight.constant = 0
+            attachmentBar.isHidden = true
+        }
+    }
+
+    func clearAttachments() {
+        for view in attachmentStack.arrangedSubviews {
+            attachmentStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        attachmentHeight.constant = 0
+        attachmentBar.isHidden = true
+        attachmentTokens.stringValue = ""
+    }
+
+    func setAttachmentTokens(_ text: String) {
+        attachmentTokens.stringValue = text
+    }
+
+    func showPagePicker(onQuery: @escaping (String) -> [PagePickerViewController.Page],
+                        onPick: @escaping (PagePickerViewController.Page) -> Void) {
+        pagePicker?.performClose(nil)
+        let controller = PagePickerViewController()
+        controller.onQuery = onQuery
+        controller.onPick = { [weak self] page in
+            self?.pagePicker?.performClose(nil)
+            self?.pagePicker = nil
+            onPick(page)
+        }
+        controller.onCancel = { [weak self] in
+            self?.pagePicker?.performClose(nil)
+            self?.pagePicker = nil
+        }
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: attachButton.bounds, of: attachButton, preferredEdge: .maxY)
+        pagePicker = popover
+    }
+
+    func showQuickActionPicker(onQuery: @escaping (String) -> [QuickAction],
+                               onPick: @escaping (QuickAction) -> Void) {
+        quickActionPicker?.performClose(nil)
+        let controller = QuickActionPickerViewController()
+        controller.onQuery = onQuery
+        controller.onPick = { [weak self] action in
+            self?.quickActionPicker?.performClose(nil)
+            self?.quickActionPicker = nil
+            onPick(action)
+        }
+        controller.onCancel = { [weak self] in
+            self?.quickActionPicker?.performClose(nil)
+            self?.quickActionPicker = nil
+        }
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: inputTextView.bounds, of: inputTextView, preferredEdge: .maxY)
+        quickActionPicker = popover
+    }
+
+    private func showModelPicker() {
+        modelPickerPopover?.performClose(nil)
+        let selectedKey = selectedModel.map { "\($0.providerID)/\($0.id)" }
+        let controller = ModelPickerViewController(
+            entries: allModelEntries,
+            selectedKey: selectedKey,
+            defaultTitle: defaultModelTitleString,
+            defaultModelHint: defaultModelHintName,
+            pinnedKeys: pinnedModelKeys)
+        controller.onCancel = { [weak self] in
+            self?.modelPickerPopover?.performClose(nil)
+            self?.modelPickerPopover = nil
+        }
+        controller.onPick = { [weak self] key in
+            guard let self else { return }
+            self.modelPickerPopover?.performClose(nil)
+            self.modelPickerPopover = nil
+            let chosen = key.isEmpty ? nil : self.modelsByKey[key]?.ref
+            self.selectedModel = chosen
+            self.updateModelPillTitle()
+            self.onModelChange?(chosen)
+        }
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = false
+        popover.show(relativeTo: modelPill.bounds, of: modelPill, preferredEdge: .minY)
+        modelPickerPopover = popover
+    }
+
+    // MARK: - Tool & Permission activity
+
+    func showTool(_ name: String?) {
+        let display = name.map { value -> String in
+            let prefix = "\(mcpServer)_"
+            return value.lowercased().hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
+        }
+        toolLabel.stringValue = display.map { L10n.t("tool.using", $0) } ?? L10n.t("tool.running")
+        toolHeight.constant = 26
+        toolBar.isHidden = false
+        toolSpinner.startAnimation(nil)
+    }
+
+    func hideTool() {
+        toolSpinner.stopAnimation(nil)
+        toolHeight.constant = 0
+        toolBar.isHidden = true
+    }
+
+    func showPermission(action: String, preview: WritePreview? = nil) {
+        let isWrite = preview?.isNotionWrite ?? false
+        permissionIsNotionWrite = isWrite
+        permissionTitle.stringValue = L10n.t(isWrite ? "permission.write_title" : "permission.title")
+        permissionTool.stringValue = preview?.headline ?? L10n.t("permission.tool", action)
+        permissionAllowButton.title = L10n.t(isWrite ? "permission.apply" : "permission.allow")
+        permissionAlwaysButton.title = L10n.t(isWrite ? "permission.allow_session" : "permission.always")
+        permissionDenyButton.title = L10n.t(isWrite ? "permission.reject" : "permission.deny")
+
+        let detailLines = preview?.detailLines ?? []
+        if detailLines.isEmpty {
+            permissionPreviewBox.isHidden = true
+            permissionHeight.constant = 74
+        } else {
+            permissionPreviewLabel.attributedStringValue = Self.styledPreview(detailLines)
+            permissionPreviewBox.isHidden = false
+            let lineCount = min(detailLines.count, 8)
+            permissionHeight.constant = CGFloat(84 + lineCount * 16 + 14)
+        }
+        permissionBar.isHidden = false
+    }
+
+    private static func styledPreview(_ lines: [String]) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let font = DesignTokens.monoFont()
+        for (i, line) in lines.prefix(8).enumerated() {
+            let color: NSColor
+            if line.hasPrefix("+ ") {
+                color = DesignTokens.success
+            } else if line.hasPrefix("- ") {
+                color = DesignTokens.danger
+            } else {
+                color = DesignTokens.textSecondary
+            }
+            let suffix = i + 1 < min(lines.count, 8) ? "\n" : ""
+            out.append(NSAttributedString(string: line + suffix, attributes: [
+                .font: font,
+                .foregroundColor: color,
+            ]))
+        }
+        return out
+    }
+
+    func hidePermission() {
+        permissionHeight.constant = 0
+        permissionBar.isHidden = true
+        permissionPreviewBox.isHidden = true
     }
 
     // MARK: - Public state
 
     func setPinned(_ pinned: Bool) {
-        pinButton.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin",
-                                  accessibilityDescription: nil)
-        pinButton.toolTip = L10n.t(pinned ? "header.pin.on" : "header.pin.off")
-        pinButton.contentTintColor = pinned ? .controlAccentColor : .secondaryLabelColor
+        isPinnedState = pinned
+        pinnedIndicatorButton.isHidden = !pinned || isCanvasMode
     }
 
     func setAgent(_ agent: String) {
-        agentMenu.select(title: agent)
-        updateAgentAppearance(agentMenu.selectedTitle ?? agent)
+        currentAgent = agent == "build" ? "build" : "plan"
+        updateAgentAppearance(currentAgent)
     }
 
+    var selectedAgent: String { currentAgent }
+
+    private func toggleAgentMode() {
+        let next = currentAgent == "build" ? "plan" : "build"
+        setAgent(next)
+        onAgentChange?(next)
+    }
+
+    /// OpenCode TUI-aligned mode styling: Plan = warm yellow/amber, Build = blue.
     private func updateAgentAppearance(_ agent: String) {
         let isBuild = agent == "build"
-        agentMenu.contentTintColor = isBuild ? .systemOrange : DesignTokens.textSecondary
-        agentMenu.customToolTip = L10n.t(isBuild ? "header.agent.build_tooltip" : "header.agent.plan_tooltip")
+        modePill.title = L10n.t(isBuild ? "mode.build" : "mode.plan")
+        modePill.setSymbol(isBuild ? "hammer" : "eye", pointSize: 11.5, weight: .medium)
+        modePill.tintColor = isBuild ? DesignTokens.buildTint : DesignTokens.planTint
+        modePill.idleFill = isBuild ? DesignTokens.buildPillBackground : DesignTokens.planPillBackground
+        modePill.hoverFill = isBuild ? DesignTokens.buildPillHover : DesignTokens.planPillHover
+        modePill.toolTip = L10n.t(isBuild ? "header.agent.build_tooltip" : "header.agent.plan_tooltip")
         for pair in selectionActionButtons where pair.action.buildOnly {
             pair.button.isHidden = !isBuild
         }
     }
 
-    var selectedAgent: String {
-        agentMenu.selectedTitle ?? "plan"
+    // MARK: - Models
+
+    private var defaultModelTitleString: String {
+        if let hint = defaultModelHintName, !hint.isEmpty {
+            return L10n.t("model.auto_with", hint)
+        }
+        return L10n.t("model.auto")
     }
 
-    /// Grouped by provider so 600+ models stay navigable. The first item is
-    /// "default", which leaves the choice to the server.
+    private func updateModelPillTitle() {
+        let label: String
+        if let selectedModel {
+            let key = "\(selectedModel.providerID)/\(selectedModel.id)"
+            label = modelsByKey[key]?.name ?? selectedModel.display
+        } else {
+            label = defaultModelTitleString
+        }
+        modelPill.title = label
+        modelPill.toolTip = label
+    }
+
     func configureModelMenu(models: [ModelInfo], providerNames: [String: String],
-                             selected: ModelRef?, defaultHint: ModelRef?) {
+                            selected: ModelRef?, defaultHint: ModelRef?) {
         var byKey: [String: ModelInfo] = [:]
         for model in models { byKey[model.key] = model }
         modelsByKey = byKey
-        let grouped = Dictionary(grouping: models, by: { $0.providerID })
-        let sections = grouped.keys
-            .sorted { (providerNames[$0] ?? $0).localizedCaseInsensitiveCompare(providerNames[$1] ?? $1) == .orderedAscending }
-            .map { provider -> FlatMenuButton.Section in
-                let entries = grouped[provider, default: []]
-                    .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-                    .map { FlatMenuButton.Entry(title: $0.name, key: $0.key) }
-                return FlatMenuButton.Section(title: providerNames[provider] ?? provider,
-                                              entries: entries)
+        allModelEntries = models
+            .sorted { lhs, rhs in
+                let lp = providerNames[lhs.providerID] ?? lhs.providerID
+                let rp = providerNames[rhs.providerID] ?? rhs.providerID
+                if lp != rp { return lp.localizedCaseInsensitiveCompare(rp) == .orderedAscending }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            .map {
+                ModelPickerViewController.Entry(
+                    title: $0.name,
+                    provider: providerNames[$0.providerID] ?? $0.providerID,
+                    key: $0.key)
             }
         let key = selected.flatMap { modelsByKey["\($0.providerID)/\($0.id)"]?.key }
         selectedModel = key.flatMap { modelsByKey[$0]?.ref }
-        let hintName = defaultHint.flatMap { hint in
+        defaultModelHintName = defaultHint.flatMap { hint in
             modelsByKey["\(hint.providerID)/\(hint.id)"]?.name ?? hint.display
         }
-        defaultModelTitle = hintName.map { L10n.t("model.default_with", $0) } ?? L10n.t("model.default")
-        modelMenu.setSections(sections, selectedKey: key, defaultTitle: defaultModelTitle)
-        // Ignore a stale selection that is not in the current list; the menu
-        // still shows the full grouped list, just on "default".
-        if selected != nil, key == nil {
-            selectedModel = nil
-        }
+        updateModelPillTitle()
     }
 
-    /// Reflects the model the server actually used (e.g. the config default
-    /// before the user picks anything) without collapsing the list.
-    /// Used when restoring a session from history: only selects models that are
-    /// still in the server's list.
     @discardableResult
     func applyModel(_ model: ModelRef) -> Bool {
         let key = "\(model.providerID)/\(model.id)"
         guard let info = modelsByKey[key] else { return false }
         selectedModel = info.ref
-        modelMenu.selectKey(key)
+        updateModelPillTitle()
         onModelChange?(info.ref)
         return true
     }
@@ -1651,38 +1893,26 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         let key = "\(model.providerID)/\(model.id)"
         let name = modelsByKey[key]?.name ?? model.display
         if selectedModel == nil {
-            // "default" stays selected; only its explanation changes.
-            defaultModelTitle = L10n.t("model.default_with", name)
-            modelMenu.setDefaultTitle(defaultModelTitle)
+            defaultModelHintName = name
         } else if modelsByKey[key] != nil {
             selectedModel = model
-            modelMenu.selectKey(key)
-        } else if modelsByKey.isEmpty {
-            modelMenu.setItems([model.display])
         }
+        updateModelPillTitle()
     }
+
+    // MARK: - Context Cap & Popover
 
     func setPageTitle(_ title: String?) {
         pageTitleText = title
         updateCapsuleTitle()
         if let title, !title.isEmpty {
             pageLabel.stringValue = title
-            pageLabel.textColor = DesignTokens.textSecondary
+            pageLabel.textColor = DesignTokens.textPrimary
         } else {
             pageLabel.stringValue = L10n.t("context.no_page")
             pageLabel.textColor = DesignTokens.textTertiary
         }
     }
-
-    enum ContextState: String {
-        case willInject, suppressed, inContext, notInContext, compacted
-    }
-
-    private(set) var currentContextState: ContextState = .notInContext
-
-    private var contextPopover: NSPopover?
-    private var historyPopover: NSPopover?
-    private var historyRecords: [PanelSessionRecord] = []
 
     private func setChipTitle(_ text: String, color: NSColor) {
         let paragraph = NSMutableParagraphStyle()
@@ -1692,6 +1922,17 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             .foregroundColor: color,
             .paragraphStyle: paragraph,
         ])
+    }
+
+    private func refreshContextCapTint(for state: ContextState) {
+        switch state {
+        case .willInject, .inContext:
+            composerShell.fillColor = DesignTokens.capActiveBackground
+        case .compacted:
+            composerShell.fillColor = DesignTokens.capWarningBackground
+        case .suppressed, .notInContext:
+            composerShell.fillColor = DesignTokens.capNeutralBackground
+        }
     }
 
     func setContextState(_ state: ContextState) {
@@ -1712,7 +1953,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             tip = L10n.t("context.tip.suppressed")
         case .inContext:
             key = "context.in_context"
-            color = DesignTokens.textSecondary
+            color = DesignTokens.textPrimary
             dot = DesignTokens.success
             tip = L10n.t("context.tip.in_context")
         case .notInContext:
@@ -1722,18 +1963,19 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             tip = L10n.t("context.tip.not_in_context")
         case .compacted:
             key = "context.compacted"
-            color = DesignTokens.textTertiary
-            dot = DesignTokens.textTertiary
+            color = DesignTokens.planTint
+            dot = DesignTokens.planTint
             tip = L10n.t("context.tip.compacted")
         }
         currentContextState = state
         setChipTitle(L10n.t(key), color: color)
         contextChip.toolTip = tip
         pageDot.layer?.backgroundColor = dot.cgColor
+        if !isWorkspaceMode {
+            refreshContextCapTint(for: state)
+        }
     }
 
-    /// Anchored menu of facts + the only two honest actions: send the page
-    /// again, or start a new session (the only way to actually drop it).
     func showContextMenu(title: String, subtitle: String) {
         contextPopover?.performClose(nil)
 
@@ -1748,6 +1990,47 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         subtitleLabel.textColor = DesignTokens.textSecondary
         subtitleLabel.maximumNumberOfLines = 3
 
+        var items: [NSView] = [titleLabel, subtitleLabel]
+
+        // Page / Block IDs moved cleanly from the always-visible bottom bar
+        // into this detail popover with one-click copy buttons.
+        if footerPageID != nil || footerBlockID != nil {
+            let idBox = ThemedView()
+            idBox.fillColor = DesignTokens.surface
+            idBox.strokeColor = DesignTokens.border
+            idBox.strokeWidth = 0.5
+            idBox.radius = 7
+            idBox.translatesAutoresizingMaskIntoConstraints = false
+
+            let idStack = NSStackView()
+            idStack.orientation = .vertical
+            idStack.alignment = .leading
+            idStack.spacing = 4
+            idStack.translatesAutoresizingMaskIntoConstraints = false
+
+            if let pid = footerPageID {
+                idStack.addArrangedSubview(makeIDCopyRow(
+                    prefix: L10n.t("footer.page"),
+                    value: pid,
+                    action: #selector(copyPageIDTapped)))
+            }
+            if let bid = footerBlockID {
+                idStack.addArrangedSubview(makeIDCopyRow(
+                    prefix: L10n.t("footer.block"),
+                    value: bid,
+                    action: #selector(copyBlockIDTapped)))
+            }
+            idBox.addSubview(idStack)
+            NSLayoutConstraint.activate([
+                idStack.leadingAnchor.constraint(equalTo: idBox.leadingAnchor, constant: 8),
+                idStack.trailingAnchor.constraint(equalTo: idBox.trailingAnchor, constant: -8),
+                idStack.topAnchor.constraint(equalTo: idBox.topAnchor, constant: 6),
+                idStack.bottomAnchor.constraint(equalTo: idBox.bottomAnchor, constant: -6),
+                idBox.widthAnchor.constraint(equalToConstant: 268),
+            ])
+            items.append(idBox)
+        }
+
         let reinject = NSButton(title: L10n.t("context.reinject"), target: self,
                                 action: #selector(popoverReinjectTapped))
         let fresh = NSButton(title: L10n.t("context.new_session"), target: self,
@@ -1761,22 +2044,22 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
         let row = NSStackView(views: [reinject, fresh])
         row.orientation = .horizontal
-        row.spacing = 10
+        row.spacing = 12
         row.alignment = .centerY
+        items.append(row)
 
-        let stack = NSStackView(views: [titleLabel, subtitleLabel, row])
+        let stack = NSStackView(views: items)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 6
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.backgroundColor = DesignTokens.background.cgColor
-        container.layer?.cornerRadius = 8
+        let container = ThemedView()
+        container.fillColor = DesignTokens.background
+        container.radius = 10
         container.addSubview(stack)
         NSLayoutConstraint.activate([
-            container.widthAnchor.constraint(equalToConstant: 280),
+            container.widthAnchor.constraint(equalToConstant: 296),
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
             stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
@@ -1793,6 +2076,31 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         contextPopover = popover
     }
 
+    private func makeIDCopyRow(prefix: String, value: String, action: Selector) -> NSView {
+        let short = String(value.prefix(8)) + "…"
+        let idText = [prefix, short].joined(separator: "  ")
+        let label = NSTextField(labelWithString: idText)
+        label.font = DesignTokens.monoFont()
+        label.textColor = DesignTokens.textSecondary
+        label.toolTip = value
+
+        let copy = NSButton(title: L10n.t("transcript.copy"), target: self, action: action)
+        copy.bezelStyle = .inline
+        copy.isBordered = false
+        copy.font = DesignTokens.captionFont(weight: .medium)
+        copy.contentTintColor = DesignTokens.accent
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        let row = NSStackView(views: [label, spacer, copy])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        return row
+    }
+
     func setPage(title: String?, inContext: Bool) {
         setPageTitle(title)
         setContextState(inContext ? .inContext : .notInContext)
@@ -1807,7 +2115,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         } else {
             selectionLabel.stringValue = trimmed.replacingOccurrences(of: "\n", with: " ")
             selectionRow.isHidden = false
-            selectionHeight.constant = 58
+            selectionHeight.constant = 56
         }
     }
 
@@ -1821,22 +2129,22 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardHeight.constant = visible ? 58 : 0
     }
 
+    // MARK: - Collapse, Canvas & Hero transitions
+
     func setCollapsed(_ collapsed: Bool) {
         capsuleButton.isHidden = !collapsed
+        header.isHidden = collapsed
+        mainArea.isHidden = collapsed
+        let showSidebar = !collapsed && shouldShowHistorySidebar
+        historySidebar.isHidden = !showSidebar
+        historyDividerHandle.isHidden = !showSidebar
         for handle in resizeHandles { handle.isHidden = collapsed || isCanvasMode }
-        expandedViews.forEach { $0.isHidden = collapsed }
-        historySidebar.isHidden = collapsed || !shouldShowHistorySidebar
         canvasLeftBorder.isHidden = collapsed || !isCanvasMode
         canvasTopBorder.isHidden = collapsed || !isCanvasMode
-        toolBar.isHidden = collapsed || toolHeight.constant == 0
-        permissionBar.isHidden = collapsed || permissionHeight.constant == 0
-        attachmentBar.isHidden = collapsed || attachmentHeight.constant == 0
-        // Rows with dynamic visibility keep their own state when expanded.
-        selectionRow.isHidden = collapsed || selectionLabel.stringValue.isEmpty
-        trustBar.isHidden = collapsed || trustHeight.constant == 0
-        guardBar.isHidden = collapsed || guardHeight.constant == 0
         if collapsed {
             window?.makeFirstResponder(nil)
+        } else {
+            updateHeroLayout()
         }
     }
 
@@ -1845,6 +2153,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             || quickActionPicker?.isShown == true
             || contextPopover?.isShown == true
             || historyPopover?.isShown == true
+            || modelPickerPopover?.isShown == true
     }
 
     var canShowHistorySidebar: Bool {
@@ -1855,45 +2164,69 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         canShowHistorySidebar && historySidebarPreferredOpen
     }
 
+    private var isHeroCentered: Bool {
+        isCanvasMode && !hasMessages && capsuleButton.isHidden
+    }
+
     func setCanvasMode(_ active: Bool) {
         isCanvasMode = active
-        (header as? HeaderView)?.allowsDrag = !active
+        header.allowsDrag = !active
         layer?.cornerRadius = active ? 0 : DesignTokens.cornerRadius
-        canvasLeftBorder.isHidden = !active
-        canvasTopBorder.isHidden = !active
-        pinButton.isHidden = active
-        canvasButton.image = NSImage(
-            systemSymbolName: active ? "arrow.down.right.and.arrow.up.left"
-                                     : "arrow.up.left.and.arrow.down.right",
-            accessibilityDescription: nil)
+        canvasLeftBorder.isHidden = !active || !capsuleButton.isHidden
+        canvasTopBorder.isHidden = !active || !capsuleButton.isHidden
+
+        // Adapt minimal top bar for Canvas vs Sidebar.
+        sidebarToggleButton.isHidden = !active
+        historyButton.isHidden = active
+        moreButton.isHidden = active
+        closeButton.isHidden = active
+        pinnedIndicatorButton.isHidden = active || !isPinnedState
+
+        canvasButton.setSymbol(active ? "arrow.down.right.and.arrow.up.left"
+                                      : "arrow.up.left.and.arrow.down.right")
         canvasButton.toolTip = L10n.t(active ? "header.canvas.exit" : "header.canvas.enter")
+        modelPillMaxWidth.constant = active ? 250 : 185
+
         for handle in resizeHandles { handle.isHidden = active || !capsuleButton.isHidden }
         if active {
-            NSLayoutConstraint.deactivate(narrowInputConstraints)
-            NSLayoutConstraint.activate(wideInputConstraints)
+            NSLayoutConstraint.deactivate(narrowComposerConstraints)
+            NSLayoutConstraint.activate(wideComposerConstraints)
         } else {
-            NSLayoutConstraint.deactivate(wideInputConstraints)
-            NSLayoutConstraint.activate(narrowInputConstraints)
+            NSLayoutConstraint.deactivate(wideComposerConstraints)
+            NSLayoutConstraint.activate(narrowComposerConstraints)
         }
         updateHistorySidebarWidthForBounds()
-        updateEmptyState()
+        updateWideComposerWidthForBounds()
+        updateHeroLayout()
+        updateInputHeight()
         needsLayout = true
     }
 
     func toggleHistorySidebar() {
         historySidebarPreferredOpen.toggle()
         updateHistorySidebarWidthForBounds()
+        updateWideComposerWidthForBounds()
     }
 
     private func updateHistorySidebarWidthForBounds() {
         let show = shouldShowHistorySidebar && capsuleButton.isHidden
-        let target: CGFloat = show ? 230 : 0
+        let total = bounds.width > 0 ? bounds.width : 1440
+        let clamped = Self.clampedHistorySidebarWidth(preferredHistorySidebarWidth, totalWidth: total)
+        let target: CGFloat = show ? clamped : 0
         if historySidebar.isHidden == show {
             historySidebar.isHidden = !show
+        }
+        if historyDividerHandle.isHidden == show {
+            historyDividerHandle.isHidden = !show
+        }
+        if abs(historySidebarInnerWidth.constant - clamped) > 0.5 {
+            historySidebarInnerWidth.constant = clamped
         }
         if abs(historySidebarWidth.constant - target) > 0.5 {
             historySidebarWidth.constant = target
         }
+        // Hide top-left newButton when the sidebar already shows its own "+ New" row.
+        newButton.isHidden = show
     }
 
     func setWorkspaceMode(_ active: Bool, recentPageTitle: String? = nil) {
@@ -1906,9 +2239,10 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             pageLabel.textColor = DesignTokens.textPrimary
             setChipTitle(L10n.t("context.workspace_ondemand"), color: DesignTokens.accent)
             contextChip.toolTip = L10n.t("context.tip.workspace")
+            composerShell.fillColor = DesignTokens.capActiveBackground
             inputPlaceholder.stringValue = L10n.t("input.workspace.placeholder")
             if let recent = recentPageTitle, !recent.isEmpty {
-                attachRecentButton.title = "  " + L10n.t("context.attach_recent", recent) + "  "
+                attachRecentButton.title = L10n.t("context.attach_recent", recent)
                 attachRecentButton.toolTip = L10n.t("context.attach_recent.tooltip", recent)
                 attachRecentButton.isHidden = false
             } else {
@@ -1916,14 +2250,28 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             }
         } else {
             pageIcon.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
-            pageIcon.contentTintColor = .tertiaryLabelColor
+            pageIcon.contentTintColor = DesignTokens.textTertiary
             attachRecentButton.isHidden = true
             inputPlaceholder.stringValue = L10n.t("input.placeholder")
+            refreshContextCapTint(for: currentContextState)
         }
-        updateEmptyState()
+        updateHeroLayout()
     }
 
-    private func updateEmptyState() {
+    private func updateHeroLayout() {
+        let hero = isHeroCentered
+        heroHeader.isHidden = !hero
+        heroSuggestions.isHidden = !hero
+        transcriptView.isHidden = hero || !capsuleButton.isHidden
+
+        if hero {
+            composerBottomConstraint.isActive = false
+            composerCenterYConstraint.isActive = true
+        } else {
+            composerCenterYConstraint.isActive = false
+            composerBottomConstraint.isActive = true
+        }
+
         let titleKey: String
         let subtitleKey: String
         if isWorkspaceMode && isCanvasMode {
@@ -1939,12 +2287,19 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             titleKey = "empty.title"
             subtitleKey = "empty.subtitle"
         }
+        heroTitleLabel.stringValue = L10n.t(titleKey)
+        heroSubtitleLabel.stringValue = L10n.t(subtitleKey)
+        // Web empty state is only shown in Sidebar mode (Canvas uses native Hero).
         transcriptWeb.setEmptyState(title: L10n.t(titleKey),
                                     subtitle: L10n.t(subtitleKey),
-                                    showLogo: isCanvasMode)
+                                    showLogo: false)
     }
 
+    // MARK: - History sidebar & popover
+
     func updateHistorySidebar(_ records: [PanelSessionRecord], currentID: String?) {
+        let previousTopID = sidebarRecords.first?.id
+        let savedOrigin = historySidebarScroll.contentView.bounds.origin
         for view in historySidebarStack.arrangedSubviews {
             historySidebarStack.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -1957,7 +2312,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             historySidebarStack.addArrangedSubview(empty)
             return
         }
-        for (index, record) in records.prefix(40).enumerated() {
+        for record in records.prefix(40) {
             let isCurrent = record.id == currentID
             let pageName = (record.pageTitle ?? "").isEmpty ? L10n.t("context.workspace") : (record.pageTitle ?? "")
             let label: String
@@ -1968,82 +2323,28 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             } else {
                 label = pageName
             }
-
-            let row = NSView()
-            row.wantsLayer = true
-            row.layer?.cornerRadius = 6
-            row.layer?.backgroundColor = isCurrent
-                ? DesignTokens.accent.withAlphaComponent(0.12).cgColor
-                : NSColor.clear.cgColor
-            row.translatesAutoresizingMaskIntoConstraints = false
-
-            let title = NSTextField(labelWithString: label)
-            title.font = DesignTokens.uiFont(weight: isCurrent ? .semibold : .regular)
-            title.textColor = isCurrent ? DesignTokens.accent : DesignTokens.textPrimary
-            title.lineBreakMode = .byTruncatingTail
-            title.translatesAutoresizingMaskIntoConstraints = false
-
             let subtitleText = [pageName, relativeTime(record.updated)].joined(separator: " · ")
-            let subtitle = NSTextField(labelWithString: subtitleText)
-            subtitle.font = DesignTokens.captionFont()
-            subtitle.textColor = DesignTokens.textTertiary
-            subtitle.lineBreakMode = .byTruncatingTail
-            subtitle.translatesAutoresizingMaskIntoConstraints = false
-
-            let hit = NSButton(title: "", target: self, action: #selector(sidebarHistoryRowTapped(_:)))
-            hit.tag = index
-            hit.isBordered = false
-            hit.bezelStyle = .inline
-            hit.translatesAutoresizingMaskIntoConstraints = false
-
-            let remove = NSButton(title: "", target: self, action: #selector(sidebarHistoryRemoveTapped(_:)))
-            remove.tag = index
-            remove.isBordered = false
-            remove.bezelStyle = .inline
-            remove.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .medium))
-            remove.contentTintColor = DesignTokens.textTertiary
-            remove.toolTip = L10n.t("history.remove")
-            remove.alphaValue = 0.7
-            remove.translatesAutoresizingMaskIntoConstraints = false
-
-            [title, subtitle, hit, remove].forEach(row.addSubview)
-            NSLayoutConstraint.activate([
-                row.widthAnchor.constraint(equalToConstant: 210),
-                row.heightAnchor.constraint(equalToConstant: 44),
-                title.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 6),
-                title.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -4),
-                title.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
-                subtitle.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 6),
-                subtitle.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -4),
-                subtitle.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -4),
-                remove.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -6),
-                remove.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                remove.widthAnchor.constraint(equalToConstant: 14),
-                remove.heightAnchor.constraint(equalToConstant: 14),
-                hit.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-                hit.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -2),
-                hit.topAnchor.constraint(equalTo: row.topAnchor),
-                hit.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-            ])
+            let row = HistorySidebarRowView(title: label, subtitle: subtitleText, isCurrent: isCurrent)
+            row.onSelect = { [weak self] in self?.onHistoryPick?(record.id) }
+            row.onRemove = { [weak self] in self?.onHistoryRemove?(record.id) }
             historySidebarStack.addArrangedSubview(row)
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: historySidebarStack.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: historySidebarStack.trailingAnchor),
+            ])
         }
+        historySidebarScroll.documentView?.layoutSubtreeIfNeeded()
+        // If a prompt bumped a session to the top, reveal the top; otherwise
+        // preserve the user's scroll position when browsing older history.
+        let bumpedToTop = records.first?.id != previousTopID && records.first?.id == currentID
+        let targetOrigin = bumpedToTop ? .zero : savedOrigin
+        historySidebarScroll.contentView.scroll(to: targetOrigin)
+        historySidebarScroll.reflectScrolledClipView(historySidebarScroll.contentView)
     }
 
     func focusInput() {
         window?.makeFirstResponder(inputTextView)
     }
-
-
-
-
-
-
-
-
-
-
-
 
     func closeHistory() {
         guard historyPopover != nil else { return }
@@ -2055,16 +2356,11 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guard contextPopover != nil else { return }
         contextPopover?.performClose(nil)
         contextPopover = nil
-        Log.write("popover: closed")
     }
 
     func showHistory(_ records: [PanelSessionRecord], currentID: String?) {
         closeHistory()
         closeContextPopover()
-        // Group by page title, group order by most recent activity. The
-        // session's LLM name is the row label; the page name stays the header,
-        // so both are visible. Records from before session naming have
-        // `title == pageTitle` and keep the preview as the row label.
         func pageLabel(_ record: PanelSessionRecord) -> String {
             let page = record.pageTitle ?? record.title
             return page.isEmpty ? L10n.t("history.untitled") : page
@@ -2092,7 +2388,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             rows.append(empty)
         } else {
             var lastGroupTitle: String?
-            for (index, record) in groupedRecords.enumerated() {
+            for record in groupedRecords {
                 let pageName = pageLabel(record)
                 if pageName != lastGroupTitle {
                     let header = NSTextField(labelWithString: pageName)
@@ -2100,78 +2396,36 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                     header.textColor = DesignTokens.textTertiary
                     header.lineBreakMode = .byTruncatingTail
                     header.translatesAutoresizingMaskIntoConstraints = false
-                    header.widthAnchor.constraint(equalToConstant: 272).isActive = true
+                    header.widthAnchor.constraint(equalToConstant: 276).isActive = true
                     header.heightAnchor.constraint(equalToConstant: 24).isActive = true
                     rows.append(header)
                     lastGroupTitle = pageName
                     groupCount += 1
                 }
                 let isCurrent = record.id == currentID
-                let row = NSView()
-                row.translatesAutoresizingMaskIntoConstraints = false
-
                 let label: String
                 if record.title != pageName, !record.title.isEmpty {
-                    // OpenCode's LLM title wins once the session is renamed.
                     label = record.title
                 } else if let preview = record.preview, !preview.isEmpty {
                     label = preview
                 } else {
                     label = L10n.t("history.untitled")
                 }
-                let title = NSTextField(labelWithString: (isCurrent ? "● " : "") + label)
-                title.font = DesignTokens.uiFont(weight: isCurrent ? .semibold : .regular)
-                title.textColor = isCurrent ? DesignTokens.accent : DesignTokens.textPrimary
-                title.lineBreakMode = .byTruncatingTail
-                title.translatesAutoresizingMaskIntoConstraints = false
-
                 let model = record.modelProvider.flatMap { provider in
                     record.modelID.flatMap { id in modelsByKey["\(provider)/\(id)"]?.name }
                 }
                 let metaText = [record.agent, model, relativeTime(record.updated)]
                     .compactMap { $0 }.joined(separator: " · ")
-                let meta = NSTextField(labelWithString: metaText)
-                meta.font = DesignTokens.captionFont()
-                meta.textColor = DesignTokens.textTertiary
-                meta.lineBreakMode = .byTruncatingTail
-                meta.translatesAutoresizingMaskIntoConstraints = false
-
-                let hit = NSButton(title: "", target: self, action: #selector(historyRowTapped(_:)))
-                hit.tag = index
-                hit.isBordered = false
-                hit.bezelStyle = .inline
-                hit.translatesAutoresizingMaskIntoConstraints = false
-
-                let remove = NSButton(title: "", target: self, action: #selector(historyRemoveTapped(_:)))
-                remove.tag = index
-                remove.isBordered = false
-                remove.bezelStyle = .inline
-                remove.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
-                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .medium))
-                remove.contentTintColor = DesignTokens.textTertiary
-                remove.toolTip = L10n.t("history.remove")
-                remove.alphaValue = 0.75
-                remove.translatesAutoresizingMaskIntoConstraints = false
-
-                [title, meta, hit, remove].forEach(row.addSubview)
-                NSLayoutConstraint.activate([
-                    row.widthAnchor.constraint(equalToConstant: 272),
-                    row.heightAnchor.constraint(equalToConstant: 46),
-                    title.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-                    title.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -4),
-                    title.topAnchor.constraint(equalTo: row.topAnchor, constant: 2),
-                    meta.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-                    meta.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-                    meta.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -2),
-                    remove.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-                    remove.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                    remove.widthAnchor.constraint(equalToConstant: 14),
-                    remove.heightAnchor.constraint(equalToConstant: 14),
-                    hit.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-                    hit.trailingAnchor.constraint(equalTo: remove.leadingAnchor, constant: -2),
-                    hit.topAnchor.constraint(equalTo: row.topAnchor),
-                    hit.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-                ])
+                let row = HistorySidebarRowView(title: label, subtitle: metaText,
+                                                isCurrent: isCurrent, width: 276)
+                row.onSelect = { [weak self] in
+                    self?.closeHistory()
+                    self?.onHistoryPick?(record.id)
+                }
+                row.onRemove = { [weak self] in
+                    self?.closeHistory()
+                    self?.onHistoryRemove?(record.id)
+                }
                 rows.append(row)
             }
         }
@@ -2183,19 +2437,19 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.setHuggingPriority(.defaultHigh, for: .vertical)
 
-        let document = NSView()
+        let document = FlippedView()
         document.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -12),
             stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 10),
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -10),
         ])
 
-        let scroll = NSScrollView()
+        let scroll = historySidebarScroll
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = groupedRecords.count > 9
+        scroll.hasVerticalScroller = groupedRecords.count > 8
         scroll.autohidesScrollers = true
         scroll.documentView = document
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -2203,17 +2457,14 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             document.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-        ])
-        NSLayoutConstraint.activate([
-            scroll.widthAnchor.constraint(equalToConstant: 300),
+            scroll.widthAnchor.constraint(equalToConstant: 304),
             scroll.heightAnchor.constraint(equalToConstant:
-            min(CGFloat(groupedRecords.count) * 42 + CGFloat(groupCount) * 24 + 56, 460)),
+                min(CGFloat(groupedRecords.count) * 48 + CGFloat(groupCount) * 26 + 56, 460)),
         ])
 
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.backgroundColor = DesignTokens.background.cgColor
-        container.layer?.cornerRadius = 8
+        let container = ThemedView()
+        container.fillColor = DesignTokens.background
+        container.radius = 12
         container.addSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -2232,7 +2483,11 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         historyPopover = popover
     }
 
+    // MARK: - Transcript & streaming API
+
     func replayMessages(_ messages: [ChatMessage]) {
+        hasMessages = !messages.isEmpty
+        updateHeroLayout()
         transcriptWeb.replay(messages)
     }
 
@@ -2240,11 +2495,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         transcriptWeb.discardAssistant()
     }
 
-
-
-
-
-    /// Self-check hooks: type into the composer without a window server.
     func setInputTextForSelfCheck(_ text: String) {
         inputTextView.string = text
         previousInputText = text
@@ -2258,9 +2508,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         return responder === inputTextView
     }
 
-    /// Headless composer geometry (`--self-check`). A text view wider than the
-    /// clip view wraps off-screen; a text view pinned at its one-line height
-    /// clips wrapped text even when the box grows.
     var composerGeometry: (boxWidth: CGFloat, boxHeight: CGFloat, docWidth: CGFloat, docHeight: CGFloat, used: CGFloat) {
         let used = inputTextView.textContainer.flatMap {
             inputTextView.layoutManager?.usedRect(for: $0).height
@@ -2269,13 +2516,11 @@ final class PanelRootView: NSView, NSTextViewDelegate {
                 inputTextView.frame.width, inputTextView.frame.height, used)
     }
 
-    /// True while an IME candidate window is composing text. Esc must cancel
-    /// the composition before it can collapse the panel.
-    var hasMarkedText: Bool {
-        inputTextView.hasMarkedText()
-    }
+    var hasMarkedText: Bool { inputTextView.hasMarkedText() }
 
     func appendSystemLine(_ text: String) {
+        hasMessages = true
+        updateHeroLayout()
         transcriptWeb.notice(text)
     }
 
@@ -2284,17 +2529,23 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     func appendUserMessage(_ text: String) {
+        hasMessages = true
+        updateHeroLayout()
         transcriptWeb.appendUser(text)
     }
 
     func clearTranscript() {
+        hasMessages = false
+        updateHeroLayout()
         transcriptWeb.clear()
         transcriptWeb.setUsage("")
     }
 
-    // Streaming API used by ChatSession callbacks.
-
-    func beginAssistantMessage() { transcriptWeb.beginAssistant() }
+    func beginAssistantMessage() {
+        hasMessages = true
+        updateHeroLayout()
+        transcriptWeb.beginAssistant()
+    }
 
     func beginReasoning() { transcriptWeb.beginReasoning() }
     func appendReasoning(_ delta: String) { transcriptWeb.appendReasoning(delta) }
@@ -2317,9 +2568,10 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     func appendAssistantNotice(_ text: String, error: Bool = false, retry: Bool = false) {
+        hasMessages = true
+        updateHeroLayout()
         transcriptWeb.notice(text, error: error, retry: retry)
     }
-
 
     func setUsage(_ text: String) { transcriptWeb.setUsage(text) }
 
@@ -2327,30 +2579,23 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         self.streaming = streaming
         capsuleActivity = streaming ? .thinking : .idle
         updateCapsuleTitle()
-        sendButton.image = NSImage(systemSymbolName: streaming ? "stop.circle.fill" : "arrow.up.circle.fill",
-                                   accessibilityDescription: nil)
         sendButton.toolTip = L10n.t(streaming ? "input.stop.tooltip" : "input.send.tooltip")
         sendButton.setAccessibilityIdentifier(streaming ? "sidecar.stop" : "sidecar.send")
         inputTextView.isEditable = !streaming
         if !streaming {
             window?.makeFirstResponder(inputTextView)
-            updateInputAppearance()
         }
+        updateInputAppearance()
     }
 
     var isStreaming: Bool { streaming }
-
-    /// `true` when the transcript page is live; `--demo-shot` waits on this.
     var isTranscriptReady: Bool { transcriptWeb.isReady }
 
-    /// Renders the panel and the WebKit transcript into one image. Used by
-    /// `--demo-shot` for README screenshots: chrome comes from the view tree,
-    /// the transcript from `takeSnapshot` (it is a separate process).
     func demoSnapshot(_ completion: @escaping (NSImage?) -> Void) {
         transcriptWeb.snapshot { [weak self] webImage in
             guard let self else { return completion(nil) }
             var overlay: NSImageView?
-            if let webImage {
+            if let webImage, !self.transcriptView.isHidden {
                 let imageView = NSImageView(image: webImage)
                 imageView.imageScaling = .scaleAxesIndependently
                 imageView.frame = self.convert(self.transcriptWeb.bounds, from: self.transcriptWeb)
@@ -2365,9 +2610,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
             self.cacheDisplay(in: self.bounds, to: rep)
             overlay?.removeFromSuperview()
 
-            // cacheDisplay ignores the layer's corner radius and shadow, so the
-            // exported image gets a rounded clip and a hairline edge (the
-            // screenshot needs contrast against a white README).
             let image = NSImage(size: self.bounds.size)
             if let rounded = Self.roundedBitmap(rep, size: self.bounds.size) {
                 image.addRepresentation(rounded)
@@ -2410,8 +2652,16 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         return output
     }
 
-    /// Counts the view tree and reports views whose layout is ambiguous. Used
-    /// by `sidecar --self-check` so layout regressions fail CI without a screen.
+    var composerWidthForSelfCheck: CGFloat { composerDock.frame.width }
+    var historySidebarWidthForSelfCheck: CGFloat { historySidebar.frame.width }
+
+    func setHistorySidebarWidthForSelfCheck(_ width: CGFloat) {
+        preferredHistorySidebarWidth = min(max(round(width), Self.minHistorySidebarWidth),
+                                           Self.maxHistorySidebarWidth)
+        updateHistorySidebarWidthForBounds()
+        updateWideComposerWidthForBounds()
+    }
+
     func layoutReport() -> (subviews: Int, ambiguous: [String]) {
         var stack: [NSView] = [self]
         var count = 0
@@ -2419,7 +2669,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         while let view = stack.popLast() {
             count += 1
             let typeName = String(describing: type(of: view))
-            // AppKit/WebKit internals report ambiguous layout by design.
             if !typeName.hasPrefix("_"), !typeName.hasPrefix("WK"), view.hasAmbiguousLayout {
                 let identifier = view.accessibilityIdentifier()
                 ambiguous.append("\(typeName)[\(identifier.isEmpty ? "-" : identifier)]")
@@ -2432,12 +2681,10 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     func setFooter(pageID: String?, blockID: String?) {
         footerPageID = pageID
         footerBlockID = blockID
-        refreshFooter()
     }
 
     func setFooterPageID(_ pageID: String?) {
         footerPageID = pageID
-        refreshFooter()
     }
 
     private func relativeTime(_ updated: Double) -> String {
@@ -2461,12 +2708,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         }
         capsuleButton.title = title + suffix
         capsuleButton.toolTip = suffix.isEmpty ? title : title + suffix
-    }
-
-    private func refreshFooter() {
-        let page = footerPageID.map { String($0.prefix(8)) } ?? L10n.t("footer.none")
-        let block = footerBlockID.map { String($0.prefix(8)) } ?? L10n.t("footer.none")
-        footerButton.title = "\(L10n.t("footer.page")): \(page)   \(L10n.t("footer.block")): \(block)"
     }
 
     func setResizeLimits(minWidth: CGFloat, maxWidth: CGFloat, minHeight: CGFloat) {
@@ -2507,53 +2748,85 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     @objc private func pinTapped() { onTogglePin?() }
     @objc private func canvasTapped() { onToggleCanvas?() }
-    @objc private func attachRecentTapped() { onAttachRecentPage?() }
     @objc private func newTapped() { onNewChat?() }
-    @objc private func selectionQuickActionTapped(_ sender: NSButton) {
-        guard selectionActionButtons.indices.contains(sender.tag) else { return }
-        onQuickAction?(selectionActionButtons[sender.tag].action)
-    }
+    @objc private func attachButtonTapped() { onMention?() }
     @objc private func collapseTapped() { onCollapse?() }
     @objc private func closeTapped() { onClose?() }
     @objc private func expandTapped() { onExpand?() }
     @objc private func historyTapped() { onHistory?() }
+    @objc private func openSettingsTapped() { onOpenSettings?() }
 
-    @objc private func sidebarHistoryRowTapped(_ sender: NSButton) {
-        guard sidebarRecords.indices.contains(sender.tag) else { return }
-        onHistoryPick?(sidebarRecords[sender.tag].id)
+    @objc private func moreTapped() {
+        let menu = NSMenu()
+
+        let pin = NSMenuItem(
+            title: L10n.t(isPinnedState ? "header.pin.on" : "header.pin.off"),
+            action: #selector(pinTapped), keyEquivalent: "")
+        pin.target = self
+        pin.state = isPinnedState ? .on : .off
+        menu.addItem(pin)
+
+        let collapse = NSMenuItem(
+            title: L10n.t("header.collapse.tooltip"),
+            action: #selector(collapseTapped), keyEquivalent: "")
+        collapse.target = self
+        menu.addItem(collapse)
+
+        if onOpenSettings != nil {
+            menu.addItem(.separator())
+            let settings = NSMenuItem(
+                title: L10n.t("status.settings"),
+                action: #selector(openSettingsTapped), keyEquivalent: "")
+            settings.target = self
+            menu.addItem(settings)
+        }
+
+        let origin = NSPoint(x: 0, y: moreButton.bounds.maxY + 4)
+        menu.popUp(positioning: nil, at: origin, in: moreButton)
     }
 
-    @objc private func sidebarHistoryRemoveTapped(_ sender: NSButton) {
-        guard sidebarRecords.indices.contains(sender.tag) else { return }
-        onHistoryRemove?(sidebarRecords[sender.tag].id)
+    @objc private func selectionQuickActionTapped(_ sender: NSButton) {
+        guard selectionActionButtons.indices.contains(sender.tag) else { return }
+        onQuickAction?(selectionActionButtons[sender.tag].action)
     }
 
-    @objc private func historyRemoveTapped(_ sender: NSButton) {
-        guard historyRecords.indices.contains(sender.tag) else { return }
-        let id = historyRecords[sender.tag].id
-        closeHistory()
-        onHistoryRemove?(id)
-    }
-
-    @objc private func historyRowTapped(_ sender: NSButton) {
-        guard historyRecords.indices.contains(sender.tag) else { return }
-        let id = historyRecords[sender.tag].id
-        closeHistory()
-        onHistoryPick?(id)
-    }
     @objc private func contextChipTapped() { onContextClick?() }
+
     @objc private func popoverReinjectTapped() {
         contextPopover?.performClose(nil)
         onReinject?()
     }
+
     @objc private func popoverNewSessionTapped() {
         contextPopover?.performClose(nil)
         onStartNewSession?()
     }
+
+    @objc private func copyPageIDTapped() {
+        guard let pid = footerPageID else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(pid, forType: .string)
+    }
+
+    @objc private func copyBlockIDTapped() {
+        guard let bid = footerBlockID else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(bid, forType: .string)
+    }
+
     @objc private func clearSelectionTapped() { onClearSelection?() }
     @objc private func openAccessibilityTapped() { onOpenAccessibility?() }
     @objc private func repairGuardTapped() { onRepairGuard?() }
+    @objc private func permissionAllowTapped() { replyPermission("once") }
+    @objc private func permissionAlwaysTapped() {
+        replyPermission(permissionIsNotionWrite ? "session" : "always")
+    }
+    @objc private func permissionDenyTapped() { replyPermission("reject") }
 
+    private func replyPermission(_ decision: String) {
+        hidePermission()
+        onPermissionReply?(decision)
+    }
 
     @objc private func sendTapped() {
         if streaming {
@@ -2567,10 +2840,8 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         updateInputAppearance()
         onSend?(text)
     }
+}
 
-    @objc private func copyFooter() {
-        guard let value = footerPageID ?? footerBlockID else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-    }
+private extension ResizeHandleView.Edge {
+    var resizesWidth: Bool { self == .left || self == .right }
 }
