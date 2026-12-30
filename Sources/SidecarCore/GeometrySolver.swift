@@ -41,22 +41,37 @@ public struct PanelPlacementResult: Equatable {
 }
 
 public enum PanelPlacement {
-    public static let collapsedSize = CGSize(width: 260, height: 36)
+    /// Floating circular orb window size when minimized (46×46pt visible circle
+    /// + 5pt halo on each side for shadow, hover scale, activity ring, and
+    /// unread badge).
+    public static let collapsedSize = CGSize(width: 56, height: 56)
+    public static let collapsedInsetX: CGFloat = 14
+    /// Fallback distance above Notion's bottom edge when Notion's native AI
+    /// button isn't detected in the Accessibility tree.
+    public static let collapsedFallbackBottomInset: CGFloat = 104
+    /// Clear gap between the top of Notion's native AI button frame and the
+    /// bottom of our 56×56 orb window (clears Notion AI's cat ears cleanly).
+    public static let collapsedGapAboveAIButton: CGFloat = 20
 
     /// Frame for the panel next to `notion` inside `screen` (usually the
-    /// screen's `visibleFrame`). `offset` is the user's remembered drag offset.
+    /// screen's `visibleFrame`). `offset` is the user's remembered drag offset
+    /// for the expanded panel; `orbOffset` and `notionAIButton` (AppKit coords)
+    /// position the minimized floating orb.
     public static func placement(notion: CGRect,
                                  screen: CGRect,
                                  geometry: PanelGeometry,
                                  offset: CGSize = .zero,
-                                 collapsed: Bool = false) -> PanelPlacementResult {
+                                 collapsed: Bool = false,
+                                 notionAIButton: CGRect? = nil,
+                                 orbOffset: CGSize = .zero) -> PanelPlacementResult {
         guard notion.width > 0, notion.height > 0, screen.width > 0, screen.height > 0 else {
             return PanelPlacementResult(frame: .zero, overlays: false, collapsed: collapsed)
         }
 
         if collapsed {
             return collapsedPlacement(notion: notion, screen: screen,
-                                      geometry: geometry, offset: offset)
+                                      notionAIButton: notionAIButton,
+                                      orbOffset: orbOffset)
         }
 
         let width = min(max(geometry.width, geometry.minWidth), geometry.maxWidth)
@@ -135,21 +150,33 @@ public enum PanelPlacement {
                height: rect.height)
     }
 
+    /// Default anchor origin for the minimized floating orb (before applying
+    /// the user's custom drag offset). Positioned directly above Notion's native
+    /// AI button when detected so it tracks Notion's bottom bar dynamically.
+    public static func collapsedDefaultOrigin(notion: CGRect,
+                                              notionAIButton: CGRect? = nil) -> CGPoint {
+        let size = collapsedSize
+        if let ai = notionAIButton, ai.width > 0, ai.height > 0 {
+            let x = (ai.midX - size.width / 2).rounded()
+            let y = (ai.maxY + collapsedGapAboveAIButton).rounded()
+            return CGPoint(x: x, y: y)
+        }
+        return CGPoint(x: notion.maxX - size.width - collapsedInsetX,
+                       y: notion.minY + collapsedFallbackBottomInset)
+    }
+
     private static func collapsedPlacement(notion: CGRect,
                                            screen: CGRect,
-                                           geometry: PanelGeometry,
-                                           offset: CGSize) -> PanelPlacementResult {
+                                           notionAIButton: CGRect?,
+                                           orbOffset: CGSize) -> PanelPlacementResult {
         let size = collapsedSize
-        let outsideX = notion.maxX + geometry.gap
-        let overlays = outsideX + size.width > screen.maxX
-        let x = overlays ? notion.maxX - size.width - 8 : outsideX
-        let y = notion.maxY - size.height - 8
-        let rect = CGRect(x: x + offset.width,
-                          y: y + offset.height,
+        let base = collapsedDefaultOrigin(notion: notion, notionAIButton: notionAIButton)
+        let rect = CGRect(x: base.x + orbOffset.width,
+                          y: base.y + orbOffset.height,
                           width: size.width,
                           height: size.height)
         return PanelPlacementResult(frame: clamped(rect, to: screen),
-                                    overlays: overlays,
+                                    overlays: true,
                                     collapsed: true)
     }
 

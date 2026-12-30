@@ -237,6 +237,54 @@ public enum AX {
         return false
     }
 
+    /// Locates Notion's native bottom-right floating AI button (`AXPopUpButton`
+    /// titled/described `"ai"`) in AX top-left screen coordinates.
+    ///
+    /// Notion shifts this button up/down when its bottom bar opens or closes,
+    /// so anchoring Notionalia's minimized orb above it keeps clear spacing in
+    /// both states. Prunes subtrees outside the bottom-right quadrant so the
+    /// walk stays under ~1ms even on large pages.
+    public static func notionAIButtonFrame(pid: pid_t) -> CGRect? {
+        guard let window = focusedWindow(pid: pid),
+              let winFrame = frame(window),
+              winFrame.width >= 200, winFrame.height >= 200,
+              let webArea = findWebArea(in: window) else {
+            return nil
+        }
+
+        let minSearchX = winFrame.maxX - 220
+        let minSearchY = winFrame.maxY - 240
+        var stack: [(AXUIElement, Int)] = [(webArea, 0)]
+        var visited = 0
+        while let (el, depth) = stack.popLast(), visited < 350 {
+            visited += 1
+            let elFrame = frame(el)
+            if let f = elFrame, f.width > 0, f.height > 0,
+               (f.maxX < minSearchX || f.maxY < minSearchY) {
+                continue
+            }
+            let r = role(el)
+            if r == "AXPopUpButton" || r == "AXButton" {
+                let title = (string(el, kAXTitleAttribute as String) ?? "").lowercased()
+                let desc = (string(el, kAXDescriptionAttribute as String) ?? "").lowercased()
+                if (title == "ai" || desc == "ai" || desc.contains("notion ai")),
+                   let f = elFrame,
+                   f.width >= 24, f.width <= 84,
+                   f.height >= 24, f.height <= 84,
+                   f.maxX >= winFrame.maxX - 180,
+                   f.maxY >= winFrame.maxY - 220 {
+                    return f
+                }
+            }
+            if depth < 12 {
+                for child in children(el).reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
     public struct FocusedBlockInfo: Sendable, Equatable {
         public let selectedText: String?
         public let blockText: String?

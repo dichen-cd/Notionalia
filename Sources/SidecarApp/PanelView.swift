@@ -394,12 +394,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     private var guardHeight: NSLayoutConstraint!
     private let mcpServer: String
 
-    // Capsule (collapsed state)
-    private let capsuleButton = NSButton()
-    private var pageTitleText: String?
-    private enum CapsuleActivity { case idle, thinking, streaming }
-    private var capsuleActivity: CapsuleActivity = .idle
-
+    // Resize handles (hidden in Canvas mode)
     private let resizeHandles = [ResizeHandleView(edge: .left),
                                  ResizeHandleView(edge: .right),
                                  ResizeHandleView(edge: .top),
@@ -428,7 +423,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         buildTranscript()
         buildHero()
         buildComposerDock()
-        buildCapsule()
         buildCanvasBorders()
         buildResizeHandles()
         layoutChrome()
@@ -439,7 +433,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         setFooter(pageID: nil, blockID: nil)
         setSelection(nil)
         showTrustBanner(false)
-        setCollapsed(false)
         updateModelPillTitle()
         updateHeroLayout()
     }
@@ -1333,34 +1326,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardBar.isHidden = true
     }
 
-    // MARK: - Capsule & Chrome helpers
-
-    private func buildCapsule() {
-        capsuleButton.title = L10n.t("capsule.title")
-        capsuleButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: nil)
-        capsuleButton.imagePosition = .imageLeading
-        capsuleButton.bezelStyle = .inline
-        capsuleButton.isBordered = false
-        capsuleButton.font = DesignTokens.uiFont(weight: .medium)
-        capsuleButton.contentTintColor = .labelColor
-        capsuleButton.toolTip = L10n.t("capsule.tooltip")
-        capsuleButton.cell?.lineBreakMode = .byTruncatingTail
-        capsuleButton.alignment = .left
-        capsuleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        capsuleButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        capsuleButton.target = self
-        capsuleButton.action = #selector(expandTapped)
-        capsuleButton.translatesAutoresizingMaskIntoConstraints = false
-        capsuleButton.setAccessibilityIdentifier("sidecar.capsule")
-        addSubview(capsuleButton)
-        NSLayoutConstraint.activate([
-            capsuleButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            capsuleButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            capsuleButton.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            capsuleButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-        ])
-        capsuleButton.isHidden = true
-    }
+    // MARK: - Chrome helpers
 
     private func buildCanvasBorders() {
         for border in [canvasLeftBorder, canvasTopBorder] {
@@ -1903,8 +1869,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     // MARK: - Context Cap & Popover
 
     func setPageTitle(_ title: String?) {
-        pageTitleText = title
-        updateCapsuleTitle()
         if let title, !title.isEmpty {
             pageLabel.stringValue = title
             pageLabel.textColor = DesignTokens.textPrimary
@@ -2129,24 +2093,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         guardHeight.constant = visible ? 58 : 0
     }
 
-    // MARK: - Collapse, Canvas & Hero transitions
-
-    func setCollapsed(_ collapsed: Bool) {
-        capsuleButton.isHidden = !collapsed
-        header.isHidden = collapsed
-        mainArea.isHidden = collapsed
-        let showSidebar = !collapsed && shouldShowHistorySidebar
-        historySidebar.isHidden = !showSidebar
-        historyDividerHandle.isHidden = !showSidebar
-        for handle in resizeHandles { handle.isHidden = collapsed || isCanvasMode }
-        canvasLeftBorder.isHidden = collapsed || !isCanvasMode
-        canvasTopBorder.isHidden = collapsed || !isCanvasMode
-        if collapsed {
-            window?.makeFirstResponder(nil)
-        } else {
-            updateHeroLayout()
-        }
-    }
+    // MARK: - Canvas & Hero transitions
 
     var hasOpenPopover: Bool {
         pagePicker?.isShown == true
@@ -2165,15 +2112,15 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     private var isHeroCentered: Bool {
-        isCanvasMode && !hasMessages && capsuleButton.isHidden
+        isCanvasMode && !hasMessages
     }
 
     func setCanvasMode(_ active: Bool) {
         isCanvasMode = active
         header.allowsDrag = !active
         layer?.cornerRadius = active ? 0 : DesignTokens.cornerRadius
-        canvasLeftBorder.isHidden = !active || !capsuleButton.isHidden
-        canvasTopBorder.isHidden = !active || !capsuleButton.isHidden
+        canvasLeftBorder.isHidden = !active
+        canvasTopBorder.isHidden = !active
 
         // Adapt minimal top bar for Canvas vs Sidebar.
         sidebarToggleButton.isHidden = !active
@@ -2187,7 +2134,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         canvasButton.toolTip = L10n.t(active ? "header.canvas.exit" : "header.canvas.enter")
         modelPillMaxWidth.constant = active ? 250 : 185
 
-        for handle in resizeHandles { handle.isHidden = active || !capsuleButton.isHidden }
+        for handle in resizeHandles { handle.isHidden = active }
         if active {
             NSLayoutConstraint.deactivate(narrowComposerConstraints)
             NSLayoutConstraint.activate(wideComposerConstraints)
@@ -2209,7 +2156,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     private func updateHistorySidebarWidthForBounds() {
-        let show = shouldShowHistorySidebar && capsuleButton.isHidden
+        let show = shouldShowHistorySidebar
         let total = bounds.width > 0 ? bounds.width : 1440
         let clamped = Self.clampedHistorySidebarWidth(preferredHistorySidebarWidth, totalWidth: total)
         let target: CGFloat = show ? clamped : 0
@@ -2262,7 +2209,7 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         let hero = isHeroCentered
         heroHeader.isHidden = !hero
         heroSuggestions.isHidden = !hero
-        transcriptView.isHidden = hero || !capsuleButton.isHidden
+        transcriptView.isHidden = hero
 
         if hero {
             composerBottomConstraint.isActive = false
@@ -2556,10 +2503,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     }
 
     func appendAssistantDelta(_ delta: String) {
-        if capsuleActivity == .thinking {
-            capsuleActivity = .streaming
-            updateCapsuleTitle()
-        }
         transcriptWeb.appendDelta(delta)
     }
 
@@ -2577,8 +2520,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
 
     func setStreaming(_ streaming: Bool) {
         self.streaming = streaming
-        capsuleActivity = streaming ? .thinking : .idle
-        updateCapsuleTitle()
         sendButton.toolTip = L10n.t(streaming ? "input.stop.tooltip" : "input.send.tooltip")
         sendButton.setAccessibilityIdentifier(streaming ? "sidecar.stop" : "sidecar.send")
         inputTextView.isEditable = !streaming
@@ -2697,19 +2638,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
         return formatter.string(from: Date(timeIntervalSince1970: updated))
     }
 
-    private func updateCapsuleTitle() {
-        let base = pageTitleText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = (base?.isEmpty == false ? base! : L10n.t("capsule.title"))
-        let suffix: String
-        switch capsuleActivity {
-        case .idle: suffix = ""
-        case .thinking: suffix = " · " + L10n.t("capsule.thinking")
-        case .streaming: suffix = " · " + L10n.t("capsule.streaming")
-        }
-        capsuleButton.title = title + suffix
-        capsuleButton.toolTip = suffix.isEmpty ? title : title + suffix
-    }
-
     func setResizeLimits(minWidth: CGFloat, maxWidth: CGFloat, minHeight: CGFloat) {
         for handle in resizeHandles {
             handle.minWidth = minWidth
@@ -2752,7 +2680,6 @@ final class PanelRootView: NSView, NSTextViewDelegate {
     @objc private func attachButtonTapped() { onMention?() }
     @objc private func collapseTapped() { onCollapse?() }
     @objc private func closeTapped() { onClose?() }
-    @objc private func expandTapped() { onExpand?() }
     @objc private func historyTapped() { onHistory?() }
     @objc private func openSettingsTapped() { onOpenSettings?() }
 

@@ -56,7 +56,8 @@ gate with diff previews.
   with interactive diff/preview approval cards (`Apply` / `Allow session` /
   `Reject`).
 - **Stays out of the way** — follows the Notion window, never activates it on
-  the hotkey, and collapses to a compact capsule.
+  the hotkey, and minimizes on `Esc` to a draggable frosted-glass floating orb
+  anchored dynamically above Notion's native AI button.
 
 ## Requirements
 

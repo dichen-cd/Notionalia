@@ -109,12 +109,37 @@ do {
 
 do {
     let notion = CGRect(x: 0, y: 100, width: 1200, height: 800)
-    let result = PanelPlacement.placement(notion: notion, screen: screen,
-                                          geometry: geometry, collapsed: true)
-    check("collapsed flag", result.collapsed)
-    close("capsule width", result.frame.width, PanelPlacement.collapsedSize.width)
-    close("capsule height", result.frame.height, PanelPlacement.collapsedSize.height)
-    close("capsule at top-right", result.frame.maxY, notion.maxY - 8)
+    // Fallback anchor (no Notion AI button detected): ignores expanded panel drag offset.
+    let fallback = PanelPlacement.placement(notion: notion, screen: screen,
+                                            geometry: geometry,
+                                            offset: CGSize(width: -120, height: 80),
+                                            collapsed: true)
+    check("collapsed flag", fallback.collapsed)
+    close("orb width", fallback.frame.width, PanelPlacement.collapsedSize.width)
+    close("orb height", fallback.frame.height, PanelPlacement.collapsedSize.height)
+    close("orb fallback x", fallback.frame.maxX, notion.maxX - PanelPlacement.collapsedInsetX)
+    close("orb fallback y", fallback.frame.minY, notion.minY + PanelPlacement.collapsedFallbackBottomInset)
+
+    // Dynamic anchor directly above Notion's native AI button (with bottom bar on vs off).
+    let aiBarOn = CGRect(x: 1138, y: 148, width: 45, height: 44)
+    let aiBarOff = CGRect(x: 1138, y: 116, width: 45, height: 44)
+    let aboveOn = PanelPlacement.placement(notion: notion, screen: screen,
+                                           geometry: geometry, collapsed: true,
+                                           notionAIButton: aiBarOn)
+    let aboveOff = PanelPlacement.placement(notion: notion, screen: screen,
+                                            geometry: geometry, collapsed: true,
+                                            notionAIButton: aiBarOff)
+    close("orb aligned above AI button x", aboveOn.frame.midX, aiBarOn.midX, tolerance: 1)
+    close("orb above AI button (bar on)", aboveOn.frame.minY, aiBarOn.maxY + PanelPlacement.collapsedGapAboveAIButton)
+    close("orb tracks AI button (bar off)", aboveOff.frame.minY, aiBarOff.maxY + PanelPlacement.collapsedGapAboveAIButton)
+
+    // Custom orb drag offset shifts relative to dynamic anchor.
+    let dragged = PanelPlacement.placement(notion: notion, screen: screen,
+                                           geometry: geometry, collapsed: true,
+                                           notionAIButton: aiBarOn,
+                                           orbOffset: CGSize(width: -60, height: 40))
+    close("orb custom drag x", dragged.frame.minX, aboveOn.frame.minX - 60)
+    close("orb custom drag y", dragged.frame.minY, aboveOn.frame.minY + 40)
 }
 
 do {

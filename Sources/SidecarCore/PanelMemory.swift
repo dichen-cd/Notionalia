@@ -10,18 +10,27 @@ public struct PanelMemoryEntry: Codable, Equatable {
     /// Files written before heights were resizable simply omit the key.
     public var height: Double?
     public var collapsed: Bool
+    /// Remembered drag offset for the minimized floating orb relative to its
+    /// default anchor above Notion's native AI button. Optional for backward
+    /// compatibility with older `panel-memory.json` files.
+    public var orbOffsetX: Double?
+    public var orbOffsetY: Double?
 
     public init(offsetX: Double = 0, offsetY: Double = 0,
                 width: Double = 440, height: Double? = nil,
-                collapsed: Bool = false) {
+                collapsed: Bool = false,
+                orbOffsetX: Double? = nil, orbOffsetY: Double? = nil) {
         self.offsetX = offsetX
         self.offsetY = offsetY
         self.width = width
         self.height = height
         self.collapsed = collapsed
+        self.orbOffsetX = orbOffsetX
+        self.orbOffsetY = orbOffsetY
     }
 
     public var offset: CGSize { CGSize(width: offsetX, height: offsetY) }
+    public var orbOffset: CGSize { CGSize(width: orbOffsetX ?? 0, height: orbOffsetY ?? 0) }
 }
 
 public final class PanelMemoryStore {

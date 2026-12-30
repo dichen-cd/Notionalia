@@ -72,6 +72,15 @@ final class NotionTracker {
         return AX.hasContentOverlay(pid: pid, canvasFrame: canvasFrame)
     }
 
+    /// Notion's native bottom-right floating AI button frame in AX coordinates,
+    /// used to position Notionalia's minimized orb cleanly above it even as
+    /// Notion's bottom bar opens or closes.
+    func notionAIButtonFrame() -> CGRect? {
+        guard AX.isTrusted, let pid else { return nil }
+        ensureAccessibilityEnabled()
+        return AX.notionAIButtonFrame(pid: pid)
+    }
+
     /// Activates Notion and forwards a Command-modified keystroke (e.g. ⌘K or ⌘P)
     /// so shortcuts pressed while Canvas holds focus still trigger Notion Search.
     func activateAndSendCommandKey(keyCode: CGKeyCode) {

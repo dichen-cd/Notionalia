@@ -9,6 +9,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     private let memory: PanelMemoryStore
     private let window: PanelWindow
     private let root: PanelRootView
+    private let orbWindow: PanelWindow
+    private let orbView = FloatingOrbView()
 
     var onOpenSettings: (() -> Void)?
 
@@ -36,6 +38,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var isOnAIChatRoute = false
     private var lastCanvasAXRect: CGRect = .zero
     private var lastOverlayCheckTime: TimeInterval = 0
+    private var cachedNotionAIButtonAX: CGRect?
+    private var lastAIButtonCheckTime: TimeInterval = 0
     private var pinned: Bool
     private var readOnly: Bool { root.selectedAgent == "plan" }
     private var userHidden = false
@@ -121,6 +125,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         let initial = NSRect(x: 0, y: 0, width: store.config.panel.width, height: 600)
         window = PanelWindow(contentRect: initial)
         root = PanelRootView(config: store.config)
+        orbWindow = PanelWindow(contentRect: NSRect(origin: .zero, size: PanelPlacement.collapsedSize))
+        orbWindow.hasShadow = false
+        orbWindow.contentView = orbView
         super.init()
 
         // The window owns the width; the panel must fit it.
@@ -198,6 +205,29 @@ final class PanelController: NSObject, NSWindowDelegate {
         root.onCollapse = { [weak self] in self?.collapse() }
         root.onClose = { [weak self] in self?.hide(userInitiated: true) }
         root.onExpand = { [weak self] in self?.expand() }
+        orbView.onExpand = { [weak self] in self?.expand() }
+        orbView.onOpenCanvas = { [weak self] in
+            guard let self else { return }
+            self.expand()
+            self.enterCanvas(triggeredByAIChat: self.isOnAIChatRoute)
+        }
+        orbView.onHide = { [weak self] in self?.hide(userInitiated: true) }
+        orbView.onDragBegan = { [weak self] in self?.isResizing = true }
+        orbView.onDragEnded = { [weak self] origin in
+            guard let self else { return }
+            self.isResizing = false
+            self.recordOrbOrigin(origin)
+        }
+        orbView.onResetPosition = { [weak self] in
+            guard let self else { return }
+            self.entry.orbOffsetX = nil
+            self.entry.orbOffsetY = nil
+            if let key = self.memoryKey {
+                self.memory.save(self.entry, for: key)
+            }
+            self.applyPlacement(force: true)
+            Log.write("panel: orb position reset")
+        }
         root.onHistory = { [weak self] in
             guard let self else { return }
             if self.canvasMode && self.root.canShowHistorySidebar {
@@ -399,25 +429,45 @@ final class PanelController: NSObject, NSWindowDelegate {
     func show(focusInput: Bool) {
         loadModelsIfNeeded()
         guard tracker.isRunning else {
+            if collapsed {
+                collapsed = false
+                orbWindow.orderOut(nil)
+            }
             root.appendNotice("notice.no_notion")
             showDetached(focusInput: focusInput)
             Log.write("panel: Notion not running; showing detached panel")
             return
         }
         userHidden = false
+        if focusInput && collapsed {
+            collapsed = false
+            if orbView.activity == .unread { orbView.activity = .idle }
+            if let key = memoryKey {
+                entry.collapsed = false
+                memory.save(entry, for: key)
+            }
+            orbWindow.orderOut(nil)
+        }
         attachObserver()
         applyPlacement(force: true)
-        window.alphaValue = overlay ? 0.97 : 1
-        window.orderFrontRegardless()
-        if focusInput {
-            window.makeKey()
-            root.focusInput()
-            Log.write("panel: focus requested key=\(window.isKeyWindow) appActive=\(NSApp.isActive) responder=\(String(describing: window.firstResponder.map { type(of: $0) }))")
+        if collapsed {
+            window.orderOut(nil)
+            orbWindow.alphaValue = 1
+            orbWindow.orderFrontRegardless()
+        } else {
+            orbWindow.orderOut(nil)
+            window.alphaValue = overlay ? 0.97 : 1
+            window.orderFrontRegardless()
+            if focusInput {
+                window.makeKey()
+                root.focusInput()
+                Log.write("panel: focus requested key=\(window.isKeyWindow) appActive=\(NSApp.isActive) responder=\(String(describing: window.firstResponder.map { type(of: $0) }))")
+            }
         }
         startFollowTimer()
         updateTrustBanner()
         updateGuardBanner()
-        Log.write("panel: shown (focus=\(focusInput))")
+        Log.write("panel: shown (focus=\(focusInput) collapsed=\(collapsed))")
     }
 
     /// Shows at the right edge of the main screen when Notion is not running,
@@ -445,8 +495,13 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func hide(userInitiated: Bool) {
         root.closeContextPopover()
+        root.closeHistory()
         if userInitiated { userHidden = true }
         stopFollowTimer()
+        if orbWindow.isVisible {
+            orbWindow.orderOut(nil)
+            Log.write("panel: orb hidden")
+        }
         guard window.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
@@ -505,7 +560,9 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func toggle() {
-        if window.isVisible, window.isKeyWindow {
+        if collapsed {
+            show(focusInput: true)
+        } else if window.isVisible, window.isKeyWindow {
             hide(userInitiated: true)
         } else if window.isVisible {
             window.makeKey()
@@ -516,9 +573,9 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func notionActivated() {
-        Log.write("activate: Notion visible=\(window.isVisible) pinned=\(pinned) input=\(root.isInputFocused) hidden=\(userHidden) appActive=\(NSApp.isActive)")
+        Log.write("activate: Notion visible=\(isVisible) collapsed=\(collapsed) pinned=\(pinned) input=\(root.isInputFocused) hidden=\(userHidden) appActive=\(NSApp.isActive)")
         guard !userHidden else { return }
-        if !window.isVisible {
+        if !isVisible {
             show(focusInput: false)
         } else if root.isInputFocused, !window.isKeyWindow {
             // Drop the stale field editor so a later switch is judged fresh.
@@ -528,11 +585,11 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func otherAppActivated(bundleID: String?) {
-        Log.write("activate: \(bundleID ?? "nil") visible=\(window.isVisible) pinned=\(pinned) canvas=\(canvasMode) input=\(root.isInputFocused) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
+        Log.write("activate: \(bundleID ?? "nil") visible=\(isVisible) collapsed=\(collapsed) pinned=\(pinned) canvas=\(canvasMode) input=\(root.isInputFocused) key=\(window.isKeyWindow) appActive=\(NSApp.isActive)")
         guard bundleID != Bundle.main.bundleIdentifier else { return }
         let decision = VisibilityPolicy.onOtherAppActivated(
             pinned: pinned,
-            visible: window.isVisible,
+            visible: isVisible,
             isKeyWindow: window.isKeyWindow,
             inputFocused: root.isInputFocused,
             isCanvas: canvasMode)
@@ -550,7 +607,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         stopFollowTimer()
         observer?.stop()
         observer = nil
-        if window.isVisible { hide(userInitiated: false) }
+        if isVisible { hide(userInitiated: false) }
     }
 
     /// Headless composer check (`sidecar --self-check`): the text must wrap
@@ -677,11 +734,16 @@ final class PanelController: NSObject, NSWindowDelegate {
         if !geometryOK { exit(16) }
         for name in report.ambiguous { print("  ambiguous: \(name)") }
 
-        root.setCollapsed(true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        root.setCollapsed(false)
-        window.contentView?.layoutSubtreeIfNeeded()
-        print("panel self-check: collapsed/expanded toggle ok")
+        orbWindow.setFrame(NSRect(origin: NSPoint(x: 100, y: 100),
+                                  size: PanelPlacement.collapsedSize), display: false)
+        orbView.layoutSubtreeIfNeeded()
+        let orbSizeOK = abs(orbWindow.frame.width - PanelPlacement.collapsedSize.width) < 0.5
+            && abs(orbWindow.frame.height - PanelPlacement.collapsedSize.height) < 0.5
+            && !orbView.hasAmbiguousLayout
+            && orbView.acceptsFirstMouse(for: nil)
+            && orbView.hitTest(NSPoint(x: 28, y: 28)) === orbView
+        print("panel self-check: floating orb \(Int(orbWindow.frame.width))x\(Int(orbWindow.frame.height)) firstMouse=\(orbView.acceptsFirstMouse(for: nil)) \(orbSizeOK ? "ok" : "unexpected")")
+        if !orbSizeOK { exit(20) }
 
         // A long page title, selection and footer must not widen the panel.
         // The hidden collapsed capsule used to take the page title as its own
@@ -790,7 +852,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     var isPinned: Bool { pinned }
-    var isVisible: Bool { window.isVisible }
+    var isVisible: Bool { window.isVisible || orbWindow.isVisible }
 
     func togglePin() {
         pinned.toggle()
@@ -798,8 +860,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         store.save()
         root.setPinned(pinned)
         if pinned {
-            if !window.isVisible { show(focusInput: false) }
-        } else if VisibilityPolicy.onUnpin(visible: window.isVisible,
+            if !isVisible { show(focusInput: false) }
+        } else if VisibilityPolicy.onUnpin(visible: isVisible,
                                            notionFrontmost: tracker.isFrontmost,
                                            isKeyWindow: window.isKeyWindow) == .hide {
             // Unpinning while another app is frontmost should take effect now,
@@ -826,7 +888,12 @@ final class PanelController: NSObject, NSWindowDelegate {
         Log.write("panel: enter canvas (aiChat=\(triggeredByAIChat))")
         if collapsed {
             collapsed = false
-            root.setCollapsed(false)
+            if orbView.activity == .unread { orbView.activity = .idle }
+            orbWindow.orderOut(nil)
+            if let key = memoryKey {
+                entry.collapsed = false
+                memory.save(entry, for: key)
+            }
         }
         canvasMode = true
         canvasTriggeredByAIChat = triggeredByAIChat
@@ -880,27 +947,34 @@ final class PanelController: NSObject, NSWindowDelegate {
             exitCanvas(userDismissed: true)
         }
         guard !collapsed else { return }
-        Log.write("panel: collapse")
+        Log.write("panel: collapse to floating orb")
         collapsed = true
         root.closeContextPopover()
-        root.setCollapsed(true)
+        root.closeHistory()
+        window.makeFirstResponder(nil)
         if let key = memoryKey {
             entry.collapsed = true
             memory.save(entry, for: key)
         }
         applyPlacement(force: true)
+        window.orderOut(nil)
+        orbWindow.alphaValue = 1
+        orbWindow.orderFrontRegardless()
     }
 
     func expand() {
         guard collapsed else { return }
-        Log.write("panel: expand")
+        Log.write("panel: expand from floating orb")
         collapsed = false
-        root.setCollapsed(false)
+        if orbView.activity == .unread { orbView.activity = .idle }
         if let key = memoryKey {
             entry.collapsed = false
             memory.save(entry, for: key)
         }
+        orbWindow.orderOut(nil)
         applyPlacement(force: true)
+        window.alphaValue = overlay ? 0.97 : 1
+        window.orderFrontRegardless()
         window.makeKey()
         root.focusInput()
     }
@@ -971,13 +1045,13 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// requiring that the panel is not key, so a hotkey-opened panel over
     /// Chrome is not dismissed) makes the fade unconditional.
     private func enforceVisibility() {
-        guard window.isVisible, !userHidden else { return }
+        guard isVisible, !userHidden else { return }
         if !canvasMode {
             guard !pinned, !window.isKeyWindow else { return }
         }
         // A popover (history, context, model picker) takes key from the panel
         // while it is open. Do not treat that as "the user left".
-        guard !NSApp.windows.contains(where: { $0 !== window && $0.isVisible }) else { return }
+        guard !NSApp.windows.contains(where: { $0 !== window && $0 !== orbWindow && $0.isVisible }) else { return }
         guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
         guard front != NotionTracker.bundleID, front != Bundle.main.bundleIdentifier else { return }
         Log.write("panel: frontmost is \(front); hiding without an activation notification")
@@ -1265,17 +1339,55 @@ final class PanelController: NSObject, NSWindowDelegate {
                               store.config.panel.maxWidth)
             if collapsed != entry.collapsed {
                 collapsed = entry.collapsed
-                root.setCollapsed(collapsed)
+                if isVisible {
+                    if collapsed {
+                        window.orderOut(nil)
+                        orbWindow.alphaValue = 1
+                        orbWindow.orderFrontRegardless()
+                    } else {
+                        orbWindow.orderOut(nil)
+                        window.alphaValue = overlay ? 0.97 : 1
+                        window.orderFrontRegardless()
+                    }
+                }
             }
             Log.write("panel: layout bucket \(key) width=\(Int(entry.width)) height=\(entry.height.map { String(Int($0)) } ?? "ratio") collapsed=\(collapsed)")
         }
 
         let geometry = currentGeometry()
+        var aiButtonAppKit: CGRect?
+        if collapsed {
+            let now = ProcessInfo.processInfo.systemUptime
+            if force || now - lastAIButtonCheckTime >= 0.35 {
+                lastAIButtonCheckTime = now
+                cachedNotionAIButtonAX = tracker.notionAIButtonFrame()
+            }
+            if let axAI = cachedNotionAIButtonAX {
+                aiButtonAppKit = PanelPlacement.appKitFrame(fromAX: axAI, primaryHeight: primaryHeight)
+            }
+        }
         let result = PanelPlacement.placement(notion: notion,
                                               screen: screenVisibleFrame,
                                               geometry: geometry,
                                               offset: entry.offset,
-                                              collapsed: collapsed)
+                                              collapsed: collapsed,
+                                              notionAIButton: aiButtonAppKit,
+                                              orbOffset: entry.orbOffset)
+
+        if collapsed {
+            let target = result.frame
+            let current = orbWindow.frame
+            if force
+                || abs(target.minX - current.minX) >= 0.5
+                || abs(target.minY - current.minY) >= 0.5
+                || abs(target.width - current.width) >= 0.5
+                || abs(target.height - current.height) >= 0.5 {
+                isProgrammaticFrame = true
+                orbWindow.setFrame(target, display: false)
+                isProgrammaticFrame = false
+            }
+            return
+        }
 
         if result.overlays != overlay {
             overlay = result.overlays
@@ -1319,6 +1431,23 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     // MARK: - Remembered frame
+
+    private func recordOrbOrigin(_ origin: NSPoint) {
+        guard let axRect = tracker.focusedWindowFrame() else { return }
+        let notion = PanelPlacement.appKitFrame(fromAX: axRect, primaryHeight: primaryHeight)
+        let aiButtonAppKit = cachedNotionAIButtonAX.map {
+            PanelPlacement.appKitFrame(fromAX: $0, primaryHeight: primaryHeight)
+        }
+        let base = PanelPlacement.collapsedDefaultOrigin(notion: notion,
+                                                         notionAIButton: aiButtonAppKit)
+        entry.orbOffsetX = Double(origin.x - base.x)
+        entry.orbOffsetY = Double(origin.y - base.y)
+        let key = PanelMemoryStore.bucketKey(bundleID: NotionTracker.bundleID,
+                                             windowSize: notion.size)
+        memoryKey = key
+        memory.save(entry, for: key)
+        Log.write("panel: remembered orb offset=(\(Int(entry.orbOffsetX ?? 0)),\(Int(entry.orbOffsetY ?? 0)))")
+    }
 
     /// Placement and `recordFrame` must build the same geometry, otherwise the
     /// offset is measured against a different height than the one placement
@@ -1422,7 +1551,11 @@ extension PanelController {
             self?.root.discardAssistantMessage()
         }
         chat.onDelta = { [weak self] delta in
-            self?.root.appendAssistantDelta(delta)
+            guard let self else { return }
+            if self.orbView.activity == .thinking {
+                self.orbView.activity = .streaming
+            }
+            self.root.appendAssistantDelta(delta)
         }
         chat.onRender = { [weak self] markdown, final in
             self?.root.renderAssistantMessage(markdown, final: final)
@@ -1431,7 +1564,16 @@ extension PanelController {
             self?.root.setUsage(usage)
         }
         chat.onStreamingChanged = { [weak self] streaming in
-            self?.root.setStreaming(streaming)
+            guard let self else { return }
+            self.root.setStreaming(streaming)
+            if streaming {
+                self.orbView.activity = .thinking
+            } else if self.collapsed,
+                      self.orbView.activity == .thinking || self.orbView.activity == .streaming {
+                self.orbView.activity = .unread
+            } else {
+                self.orbView.activity = .idle
+            }
         }
         chat.onAgentModel = { [weak self] agent, modelText in
             guard let self else { return }
